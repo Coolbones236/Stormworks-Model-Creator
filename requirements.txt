@@ -1,0 +1,7 @@
+PyQt6 
+pyvista 
+pyvistaqt 
+trimesh 
+numpy 
+scipy
+pyassimp
