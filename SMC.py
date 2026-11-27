@@ -1,11 +1,12 @@
 """
 Stormworks Model Converter v2
 Converts 3D models (.obj .stl .glb .gltf .ply .off .fbx) into Stormworks vehicle XML
-using voxelization plus automatic wedge / pyramid smoothing.
+using voxelization plus automatic wedge / pyramid smoothing and sub-mesh toggling.
 
 Requires: PyQt6, pyvista, pyvistaqt, trimesh, numpy, scipy
-FBX (optional, any one of): the `assimp` command-line tool, `pip install pyassimp` (needs the
-assimp shared library), or Blender on PATH.
+FBX (optional, any one of): `pip install assimp-py` (recommended), `pip install fbxloader`,
+the `assimp` command-line tool, `pip install pyassimp` (needs the assimp shared library),
+or Blender on PATH.
 """
 
 import os
@@ -21,7 +22,7 @@ import numpy as np
 import pyvista as pv
 import trimesh
 from pyvistaqt import QtInteractor
-from PyQt6.QtCore import QSettings, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QSettings, Qt, QThread, QTimer
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
@@ -34,6 +35,9 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QProgressBar,
@@ -784,7 +788,7 @@ def export_stormworks_xml(
         f.write("      </components>\n    </body>\n  </bodies>\n  <logic_node_links />\n</vehicle>\n")
 
 
-# --- FBX loading (trimesh has no native FBX reader) ---
+# --- FBX & Multi-Part Loading ---
 
 _BLENDER_SCRIPT = (
     "import bpy,sys\n"
@@ -793,6 +797,90 @@ _BLENDER_SCRIPT = (
     "bpy.ops.import_scene.fbx(filepath=a[0])\n"
     "bpy.ops.export_scene.gltf(filepath=a[1],export_format='GLB')\n"
 )
+
+
+def _load_fbx_via_assimp_py(path: str):
+    """Loads FBX natively using assimp-py and returns a list of (name, Trimesh) parts."""
+    import assimp_py
+
+    flags = (
+        assimp_py.Process_Triangulate
+        | assimp_py.Process_JoinIdenticalVertices
+        | assimp_py.Process_PreTransformVertices
+    )
+    scene = assimp_py.ImportFile(path, flags)
+    materials = getattr(scene, "materials", []) or []
+
+    skip_tokens = ("lod1", "lod2", "lod3", "ucx_", "ubx_", "usp_", "collision", "collider", "proxy")
+    seen_signatures = set()
+    parts = []
+
+    for i, m in enumerate(scene.meshes):
+        name = (getattr(m, "name", "") or f"mesh_{i}").strip()
+        verts = np.asarray(m.vertices, dtype=float)
+        if verts.ndim == 1:
+            if len(verts) % 3 != 0:
+                continue
+            verts = verts.reshape(-1, 3)
+        if len(verts) == 0 or not m.indices:
+            continue
+
+        faces = np.asarray(m.indices, dtype=np.int64)
+        if faces.ndim == 1:
+            if len(faces) % 3 != 0:
+                continue
+            faces = faces.reshape(-1, 3)
+        elif faces.shape[1] != 3:
+            continue
+
+        if any(tok in name.lower() for tok in skip_tokens):
+            continue
+
+        center = tuple(np.round(verts.mean(axis=0), 2))
+        extents = tuple(np.round(verts.max(axis=0) - verts.min(axis=0), 2))
+        sig = (len(verts), len(faces), center, extents)
+        if sig in seen_signatures:
+            continue
+        seen_signatures.add(sig)
+
+        tm = trimesh.Trimesh(verts, faces, process=False)
+
+        colors = None
+        try:
+            if m.colors and len(m.colors[0]):
+                c = np.asarray(m.colors[0], dtype=float)
+                if c.ndim == 1 and len(c) == len(verts) * 4:
+                    c = c.reshape(-1, 4)
+                elif c.ndim == 1 and len(c) == len(verts) * 3:
+                    c = c.reshape(-1, 3)
+                if c.ndim == 2 and len(c) == len(verts):
+                    colors = (np.clip(c[:, :3], 0.0, 1.0) * 255).astype(np.uint8)
+        except Exception:
+            colors = None
+
+        if colors is None:
+            rgb = DEFAULT_COLOR
+            try:
+                mat_idx = getattr(m, "material_index", -1)
+                if 0 <= mat_idx < len(materials):
+                    diff = materials[mat_idx].get("COLOR_DIFFUSE")
+                    if diff is not None:
+                        rgb = (np.clip(np.asarray(diff[:3], dtype=float), 0.0, 1.0) * 255).astype(np.uint8)
+            except Exception:
+                pass
+            colors = np.tile(rgb, (len(verts), 1))
+
+        tm.visual = trimesh.visual.ColorVisuals(tm, vertex_colors=colors)
+        parts.append((name, tm))
+
+    return parts if parts else None
+
+
+def _load_fbx_via_fbxloader(path: str):
+    """Pure-Python fallback for binary FBX geometry (no materials/textures)."""
+    from fbxloader import FBXLoader
+
+    return FBXLoader(path).export_trimesh()
 
 
 def _load_fbx_via_cli(path: str):
@@ -813,7 +901,7 @@ def _load_fbx_via_cli(path: str):
             try:
                 subprocess.run(cmd, check=True, capture_output=True, timeout=300)
                 if os.path.isfile(out):
-                    return trimesh.load(out, force="mesh")
+                    return trimesh.load(out)
             except Exception:
                 if os.path.isfile(out):
                     os.remove(out)
@@ -840,7 +928,7 @@ def _load_fbx_via_pyassimp(path: str):
 
         def walk(node, parent_tf):
             tf = parent_tf @ np.asarray(node.transformation, dtype=float)
-            for m in node.meshes:
+            for idx, m in enumerate(node.meshes):
                 verts = np.asarray(m.vertices, dtype=float)
                 faces = np.asarray(m.faces, dtype=np.int64)
                 if len(verts) == 0 or len(faces) == 0 or faces.shape[1] != 3:
@@ -856,47 +944,69 @@ def _load_fbx_via_pyassimp(path: str):
                     colors = np.tile(material_rgb(m), (len(verts), 1))
                 tm.visual = trimesh.visual.ColorVisuals(tm, vertex_colors=colors)
                 tm.apply_transform(tf)
-                parts.append(tm)
+                name = getattr(m, "name", "") or getattr(node, "name", "") or f"mesh_{len(parts)}"
+                parts.append((str(name), tm))
             for child in node.children:
                 walk(child, tf)
 
         walk(scene.rootnode, np.eye(4))
-    if not parts:
-        return None
-    return trimesh.util.concatenate(parts)
+    return parts if parts else None
 
 
-def load_mesh_file(path: str):
-    """Loads a mesh from disk. FBX goes through external converters since trimesh lacks it."""
+def _scene_to_parts(loaded, fallback_name: str):
+    """Converts a trimesh Scene or Trimesh into a list of (name, Trimesh) tuples."""
+    if isinstance(loaded, trimesh.Trimesh):
+        return [(fallback_name, loaded)] if len(loaded.vertices) > 0 else []
+    if isinstance(loaded, trimesh.Scene):
+        parts = []
+        for node_name in loaded.graph.nodes_geometry:
+            transform, geom_name = loaded.graph[node_name]
+            geom = loaded.geometry.get(geom_name)
+            if isinstance(geom, trimesh.Trimesh) and len(geom.vertices) > 0:
+                tm = geom.copy()
+                tm.apply_transform(transform)
+                parts.append((str(node_name or geom_name), tm))
+        return parts
+    return []
+
+
+def load_mesh_parts(path: str):
+    """Loads a 3D file and returns a list of (name, Trimesh) parts."""
+    fallback_name = os.path.splitext(os.path.basename(path))[0]
     if os.path.splitext(path)[1].lower() != ".fbx":
-        return trimesh.load(path, force="mesh")
+        loaded = trimesh.load(path)
+        return _scene_to_parts(loaded, fallback_name)
+
+    loaders = (
+        ("assimp-py", _load_fbx_via_assimp_py),
+        ("fbxloader", lambda p: _scene_to_parts(_load_fbx_via_fbxloader(p), fallback_name)),
+        ("CLI (assimp/blender)", lambda p: _scene_to_parts(_load_fbx_via_cli(p), fallback_name)),
+        ("pyassimp", _load_fbx_via_pyassimp),
+    )
 
     errors = []
-    mesh = None
-    try:
-        mesh = _load_fbx_via_cli(path)
-    except Exception as exc:
-        errors.append(str(exc))
-    if mesh is None:
+    for name, fn in loaders:
         try:
-            mesh = _load_fbx_via_pyassimp(path)
+            parts = fn(path)
+            if parts:
+                print(f"[FBX] Loaded {len(parts)} part(s) with: {name}")
+                return parts
         except ImportError:
-            errors.append("pyassimp is not installed")
+            errors.append(f"{name}: not installed")
         except Exception as exc:
-            errors.append(f"pyassimp: {exc}")
-    if mesh is None:
-        detail = f" ({'; '.join(errors)})" if errors else ""
-        raise ValueError(
-            "FBX support needs a converter. Install one of:\n"
-            "  - pip install pyassimp (plus the assimp library), or\n"
-            "  - the assimp command-line tool, or\n"
-            "  - Blender (on PATH)\n"
-            f"Alternatively export the model as .glb/.obj.{detail}"
-        )
-    return mesh
+            errors.append(f"{name}: {exc}")
+
+    detail = f" ({'; '.join(errors)})" if errors else ""
+    raise ValueError(
+        "FBX support needs a loader. Install one of:\n"
+        "  - pip install assimp-py  (recommended)\n"
+        "  - pip install fbxloader  (binary FBX geometry only)\n"
+        "  - the assimp CLI or Blender on PATH\n"
+        f"Alternatively export the model as .glb/.obj.{detail}"
+    )
 
 
-# --- Background worker ---
+# --- Background workers ---
 
 class VoxelWorker(QThread):
     """Runs voxelization + smoothing off the UI thread. Result is stored on the object."""
@@ -958,31 +1068,33 @@ class VoxelWorker(QThread):
 
 
 class LoadWorker(QThread):
-    """Loads (and, if enormous, simplifies) a mesh without freezing the UI."""
+    """Loads named sub-meshes (and simplifies huge ones) without freezing the UI."""
 
     def __init__(self, path: str):
         super().__init__()
         self.path = path
-        self.mesh = None
+        self.parts = []
         self.error = None
         self.note = ""
 
     def run(self):
         try:
-            mesh = load_mesh_file(self.path)
-            if not isinstance(mesh, trimesh.Trimesh) or len(mesh.vertices) == 0:
+            parts = load_mesh_parts(self.path)
+            if not parts:
                 raise ValueError("Selected file does not contain a valid 3D mesh.")
-            if len(mesh.faces) > DECIMATE_ABOVE:
-                # Voxels are ~1 block wide, so extreme detail is wasted. Best-effort only.
-                try:
-                    before = len(mesh.faces)
-                    simplified = mesh.simplify_quadric_decimation(face_count=DECIMATE_ABOVE // 2)
-                    if len(simplified.faces) > 0:
-                        mesh = simplified
-                        self.note = f"Simplified {before:,} → {len(mesh.faces):,} faces."
-                except Exception:
-                    self.note = "Very dense mesh (could not simplify); voxelizing as-is."
-            self.mesh = mesh
+            cleaned = []
+            for name, tm in parts:
+                if len(tm.faces) > DECIMATE_ABOVE:
+                    try:
+                        before = len(tm.faces)
+                        simplified = tm.simplify_quadric_decimation(face_count=DECIMATE_ABOVE // 2)
+                        if len(simplified.faces) > 0:
+                            tm = simplified
+                            self.note = f"Simplified '{name}': {before:,} → {len(tm.faces):,} faces."
+                    except Exception:
+                        self.note = "Very dense mesh (could not simplify); voxelizing as-is."
+                cleaned.append((name, tm))
+            self.parts = cleaned
         except MemoryError:
             self.error = "Out of memory while loading this file."
         except Exception as exc:
@@ -1002,7 +1114,9 @@ QPushButton:disabled { color: #6b7684; background: #222a34; }
 QPushButton#exportBtn { background: #1f7a4d; border-color: #2a9a62; font-weight: 700; font-size: 13px; }
 QPushButton#exportBtn:hover { background: #26935d; }
 QPushButton#exportBtn:disabled { background: #25302b; border-color: #2c3a33; color: #5f6f66; }
-QSpinBox, QComboBox { background: #232b36; border: 1px solid #3a4658; border-radius: 4px; padding: 2px 4px; }
+QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit, QListWidget {
+    background: #232b36; border: 1px solid #3a4658; border-radius: 4px; padding: 2px 4px;
+}
 QSlider::groove:horizontal { height: 4px; background: #34404f; border-radius: 2px; }
 QSlider::handle:horizontal { background: #7fc8f8; width: 14px; margin: -5px 0; border-radius: 7px; }
 QCheckBox::indicator { width: 14px; height: 14px; }
@@ -1024,6 +1138,8 @@ class StormworksConverterGUI(QMainWindow):
         self.setAcceptDrops(True)
 
         self.base_mesh = None
+        self.mesh_parts = []  # list of (name, trimesh.Trimesh)
+        self._load_note = ""
         self.model_name = "vehicle"
         self.rot_steps = [0, 0, 0]
         self.level = IDENTITY9
@@ -1109,6 +1225,30 @@ class StormworksConverterGUI(QMainWindow):
         file_layout.addWidget(self.file_label)
         file_layout.addWidget(self.mesh_info)
         controls.addWidget(file_group)
+
+        # 1b. Sub-Meshes (shown for multi-part models like FBX/GLB)
+        self.parts_group = QGroupBox("Sub-Meshes (Parts)")
+        parts_layout = QVBoxLayout(self.parts_group)
+
+        self.parts_filter = QLineEdit()
+        self.parts_filter.setPlaceholderText("Filter parts (e.g. wheel, door, glass)...")
+        self.parts_filter.textChanged.connect(self._filter_parts_list)
+        parts_layout.addWidget(self.parts_filter)
+
+        btn_row = QHBoxLayout()
+        for label, mode in (("All", "all"), ("None", "none"), ("Invert", "invert")):
+            b = QPushButton(label)
+            b.clicked.connect(lambda _, m=mode: self._bulk_toggle_parts(m))
+            btn_row.addWidget(b)
+        parts_layout.addLayout(btn_row)
+
+        self.parts_list = QListWidget()
+        self.parts_list.setMaximumHeight(170)
+        self.parts_list.itemChanged.connect(self._on_parts_changed)
+        parts_layout.addWidget(self.parts_list)
+
+        self.parts_group.hide()
+        controls.addWidget(self.parts_group)
 
         # 2. Orientation
         rot_group = QGroupBox("2. Orientation (90° Steps)")
@@ -1426,7 +1566,7 @@ class StormworksConverterGUI(QMainWindow):
         if urls:
             self.load_path(urls[0].toLocalFile())
 
-    # ---------- Loading / orientation ----------
+    # ---------- Loading / sub-mesh checklist / orientation ----------
 
     def open_model(self):
         exts = " ".join(f"*{e}" for e in SUPPORTED)
@@ -1456,20 +1596,92 @@ class StormworksConverterGUI(QMainWindow):
             QMessageBox.critical(self, "Load Error", f"Failed to load model:\n{loader.error}")
             return
 
-        mesh = loader.mesh
-        self.base_mesh = mesh
-        self._vox_cache = None
+        self.mesh_parts = loader.parts
+        self._load_note = loader.note
         self.model_name = os.path.splitext(os.path.basename(loader.path))[0]
         self.rot_steps = [0, 0, 0]
         self._update_rot_label()
         self.file_label.setText(os.path.basename(loader.path))
+
+        # Populate sub-mesh checklist
+        self.parts_list.blockSignals(True)
+        self.parts_list.clear()
+        self.parts_filter.clear()
+        for idx, (name, tm) in enumerate(self.mesh_parts):
+            item = QListWidgetItem(f"{name}  ({len(tm.faces):,} faces)")
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
+            item.setData(Qt.ItemDataRole.UserRole, idx)
+            self.parts_list.addItem(item)
+        self.parts_list.blockSignals(False)
+        self.parts_group.setVisible(len(self.mesh_parts) > 1)
+
+        self._first_render = True
+        self._on_parts_changed(immediate=True)
+
+    def _filter_parts_list(self, text: str):
+        needle = text.strip().lower()
+        for row in range(self.parts_list.count()):
+            item = self.parts_list.item(row)
+            item.setHidden(bool(needle) and needle not in item.text().lower())
+
+    def _bulk_toggle_parts(self, mode: str):
+        """Applies All / None / Invert to currently visible (filtered) items."""
+        self.parts_list.blockSignals(True)
+        for row in range(self.parts_list.count()):
+            item = self.parts_list.item(row)
+            if item.isHidden():
+                continue
+            if mode == "all":
+                item.setCheckState(Qt.CheckState.Checked)
+            elif mode == "none":
+                item.setCheckState(Qt.CheckState.Unchecked)
+            else:
+                new_state = (
+                    Qt.CheckState.Unchecked
+                    if item.checkState() == Qt.CheckState.Checked
+                    else Qt.CheckState.Checked
+                )
+                item.setCheckState(new_state)
+        self.parts_list.blockSignals(False)
+        self._on_parts_changed()
+
+    def _on_parts_changed(self, *_, immediate: bool = False):
+        selected = []
+        for row in range(self.parts_list.count()):
+            item = self.parts_list.item(row)
+            if item.checkState() == Qt.CheckState.Checked:
+                idx = item.data(Qt.ItemDataRole.UserRole)
+                selected.append(self.mesh_parts[idx][1])
+
+        self._vox_cache = None
+        if not selected:
+            self.base_mesh = None
+            self.mesh_info.setText("No sub-meshes selected.")
+            self.export_btn.setEnabled(False)
+            self.export_act.setEnabled(False)
+            self.block_coords = np.empty((0, 3), dtype=int)
+            self.wedge_coords = np.empty((0, 3), dtype=int)
+            self.pyr_coords = np.empty((0, 3), dtype=int)
+            self._update_stats()
+            self.render_scene()
+            return
+
+        self.base_mesh = selected[0] if len(selected) == 1 else trimesh.util.concatenate(selected)
+        mesh = self.base_mesh
         wt = "watertight" if mesh.is_watertight else "NOT watertight (fill may be incomplete)"
-        extra = f"\n{loader.note}" if loader.note else ""
-        self.mesh_info.setText(f"{len(mesh.vertices):,} verts · {len(mesh.faces):,} faces · {wt}{extra}")
+        extra = f"\n{self._load_note}" if self._load_note else ""
+        self.mesh_info.setText(
+            f"{len(selected)}/{len(self.mesh_parts)} parts · "
+            f"{len(mesh.vertices):,} verts · {len(mesh.faces):,} faces · {wt}{extra}"
+        )
         self.export_btn.setEnabled(True)
         self.export_act.setEnabled(True)
-        self._first_render = True
-        self.rebuild_voxels()
+
+        if immediate:
+            self.rebuild_voxels()
+        else:
+            self.schedule_rebuild()
 
     def _update_rot_label(self):
         x, y, z = (r * 90 for r in self.rot_steps)

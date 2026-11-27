@@ -4,4 +4,5 @@ pyvistaqt
 trimesh 
 numpy 
 scipy
-pyassimp
+assimp-py
+fbxloader
