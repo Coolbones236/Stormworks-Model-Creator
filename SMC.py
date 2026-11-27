@@ -1,5 +1,6 @@
 """
 Stormworks Model Converter v2
+=============================
 Converts 3D models (.obj .stl .glb .gltf .ply .off .fbx) into Stormworks vehicle XML
 using voxelization plus automatic wedge / pyramid smoothing and sub-mesh toggling.
 
@@ -9,14 +10,16 @@ the `assimp` command-line tool, `pip install pyassimp` (needs the assimp shared 
 or Blender on PATH.
 """
 
+from __future__ import annotations
+
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from typing import NamedTuple, Optional
 
 import numpy as np
 import pyvista as pv
@@ -31,6 +34,7 @@ from PyQt6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -52,17 +56,24 @@ from scipy.ndimage import binary_dilation, binary_erosion, convolve, generate_bi
 from scipy.ndimage import label as nd_label
 from scipy.spatial import ConvexHull, cKDTree
 
+# =============================================================================
+# Constants
+# =============================================================================
+
 APP_NAME = "Stormworks Model Converter"
 BLOCK_METERS = 0.25
-PART_WARN = 30_000
-PART_HEAVY = 60_000
-MAX_GRID_CELLS = 40_000_000   # hard cap on the dense voxel grid (memory guard)
-DEFAULT_PART_BUDGET = 150_000  # auto-reduce resolution above this many blocks (0 = unlimited)
-DECIMATE_ABOVE = 1_500_000     # try to simplify meshes with more faces than this on load
+PART_WARN = 30_000              # stats turn yellow
+PART_HEAVY = 60_000             # stats turn red
+PART_EXPORT_CONFIRM = 200_000   # ask before exporting more parts than this
+MAX_GRID_CELLS = 40_000_000     # hard cap on the dense voxel grid (memory guard)
+DEFAULT_PART_BUDGET = 150_000   # auto-reduce resolution above this many blocks (0 = unlimited)
+DECIMATE_ABOVE = 1_500_000      # try to simplify meshes with more faces than this on load
 IDENTITY9 = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 SUPPORTED = (".obj", ".stl", ".glb", ".gltf", ".ply", ".off", ".fbx")
+PAD = 2  # empty border added around occupancy grids so neighbour lookups never leave them
+DEFAULT_COLOR = np.array([207, 216, 220], dtype=np.uint8)
 
-# --- Geometry Templates for Vectorized 3D Preview ---
+# --- Geometry templates for the vectorized 3D preview ---
 
 CUBE_VERTS = np.array(
     [
@@ -82,8 +93,7 @@ CUBE_FACES = np.array(
     dtype=np.int32,
 )
 CUBE_FACE_DIRS = np.array(
-    [[0, 0, -1], [0, 0, 1], [0, -1, 0], [0, 1, 0], [-1, 0, 0], [1, 0, 0]],
-    dtype=int,
+    [[0, 0, -1], [0, 0, 1], [0, -1, 0], [0, 1, 0], [-1, 0, 0], [1, 0, 0]], dtype=int
 )
 
 # Default 02_wedge: solid faces on -Y and -Z, slope facing +Y/+Z
@@ -94,7 +104,6 @@ WEDGE_VERTS = np.array(
     ],
     dtype=np.float32,
 )
-
 WEDGE_FACES = np.array(
     [
         [3, 0, 1, 2], [3, 0, 2, 3],
@@ -107,23 +116,11 @@ WEDGE_FACES = np.array(
 
 # Default 03_pyramid: 3 orthogonal flat faces on -X, -Y, -Z
 PYRAMID_VERTS = np.array(
-    [
-        [-0.5, -0.5, -0.5],
-        [0.5, -0.5, -0.5],
-        [-0.5, 0.5, -0.5],
-        [-0.5, -0.5, 0.5],
-    ],
+    [[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [-0.5, 0.5, -0.5], [-0.5, -0.5, 0.5]],
     dtype=np.float32,
 )
-
 PYRAMID_FACES = np.array(
-    [
-        [3, 0, 2, 1],
-        [3, 0, 1, 3],
-        [3, 0, 3, 2],
-        [3, 1, 2, 3],
-    ],
-    dtype=np.int32,
+    [[3, 0, 2, 1], [3, 0, 1, 3], [3, 0, 3, 2], [3, 1, 2, 3]], dtype=np.int32
 )
 
 ORTHOGONAL_PAIRS = [
@@ -134,27 +131,55 @@ ORTHOGONAL_PAIRS = [
     ((-1, 0, 0), (0, 0, -1)), ((-1, 0, 0), (0, 0, 1)),
     ((1, 0, 0), (0, 0, -1)), ((1, 0, 0), (0, 0, 1)),
 ]
-
 ORTHOGONAL_TRIPLES = [
     ((sx, 0, 0), (0, sy, 0), (0, 0, sz))
-    for sx in (-1, 1)
-    for sy in (-1, 1)
-    for sz in (-1, 1)
+    for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)
 ]
-
-AXIS_DIRS = [
-    (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1),
-]
-
-DEFAULT_COLOR = np.array([207, 216, 220], dtype=np.uint8)
+AXIS_DIRS = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
 
 
-# --- Build parameters ---
+# =============================================================================
+# Data containers
+# =============================================================================
+
+class PartSet(NamedTuple):
+    """A group of oriented parts (wedges or pyramids): positions, 3x3 rotations, colors."""
+
+    coords: np.ndarray   # (N, 3) int
+    rots: np.ndarray     # (N, 3, 3) int
+    colors: np.ndarray   # (N, 3) uint8
+
+    @staticmethod
+    def empty() -> "PartSet":
+        return PartSet(
+            np.empty((0, 3), dtype=np.int64),
+            np.empty((0, 3, 3), dtype=np.int64),
+            np.empty((0, 3), dtype=np.uint8),
+        )
+
+    @staticmethod
+    def merge(a: "PartSet", b: "PartSet") -> "PartSet":
+        return PartSet(*(np.concatenate((x, y)) for x, y in zip(a, b)))
+
+    @property
+    def count(self) -> int:
+        return len(self.coords)
+
+    def where(self, mask: np.ndarray) -> "PartSet":
+        return PartSet(self.coords[mask], self.rots[mask], self.colors[mask])
+
+
+class VoxelResult(NamedTuple):
+    coords: np.ndarray
+    colors: np.ndarray
+    eff_length: float
+    clamped: bool
+
 
 @dataclass(frozen=True)
 class BuildParams:
     length: int
-    fit_axis: int  # -1 = longest, 0 = X, 1 = Y, 2 = Z
+    fit_axis: int            # -1 = longest, 0 = X, 1 = Y, 2 = Z
     hollow: bool
     thickness: int
     min_island: int
@@ -170,10 +195,11 @@ class BuildParams:
     smooth_strength: int = 0   # add-only shape smoothing passes (0 = off)
     smooth_mode: int = 0       # 0 = neighborhood fill, 1 = morphological closing
     palette: int = 0           # limit paint to N colors (0 = off; post-process, not cached)
-    round_edges: bool = False  # swap convex edge blocks for wedges
-    round_corners: bool = False  # swap convex corner blocks for pyramids
+    round_edges: bool = False
+    round_corners: bool = False
 
-    def vox_key(self):
+    def vox_key(self) -> tuple:
+        """Everything that changes the raw voxels (anything else reuses the cached voxels)."""
         return (
             self.length, self.fit_axis, self.hollow, self.thickness,
             self.min_island, self.rot, self.max_parts,
@@ -182,7 +208,9 @@ class BuildParams:
         )
 
 
-# --- Core Math, Voxelization & Smoothing ---
+# =============================================================================
+# Rotation / orientation math
+# =============================================================================
 
 def wedge_rotation_matrix(u, v) -> np.ndarray:
     col_y = -np.array(u, dtype=int)
@@ -201,14 +229,87 @@ def pyramid_rotation_matrix(u, v, w) -> np.ndarray:
     return mat
 
 
-def extract_vertex_colors(mesh: trimesh.Trimesh):
+def _axis_rot(axis: int, degrees: float) -> np.ndarray:
+    a = np.radians(degrees)
+    c, s = np.cos(a), np.sin(a)
+    if axis == 0:
+        return np.array([[1, 0, 0], [0, c, -s], [0, s, c]], dtype=float)
+    if axis == 1:
+        return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]], dtype=float)
+    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]], dtype=float)
+
+
+def user_rotation(rot_steps) -> np.ndarray:
+    """Combined rotation for the 90-degree X/Y/Z steps (applied in X, Y, Z order)."""
+    R = np.eye(3)
+    for axis, steps in enumerate(rot_steps):
+        if steps % 4:
+            R = _axis_rot(axis, 90 * steps) @ R
+    return np.rint(R)  # exact for 90-degree multiples, no float dust
+
+
+def _rotation_between(a, b) -> np.ndarray:
+    """Smallest rotation matrix taking direction a onto direction b."""
+    a = np.asarray(a, dtype=float) / np.linalg.norm(a)
+    b = np.asarray(b, dtype=float) / np.linalg.norm(b)
+    v = np.cross(a, b)
+    c = float(np.dot(a, b))
+    s = float(np.linalg.norm(v))
+    if s < 1e-9:
+        if c > 0:
+            return np.eye(3)
+        axis = np.cross(a, [1.0, 0.0, 0.0])
+        if np.linalg.norm(axis) < 1e-6:
+            axis = np.cross(a, [0.0, 1.0, 0.0])
+        axis /= np.linalg.norm(axis)
+        return 2.0 * np.outer(axis, axis) - np.eye(3)
+    vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + vx + vx @ vx * ((1.0 - c) / (s * s))
+
+
+def compute_level_matrix(vertices, rot_steps, max_tilt_deg=60.0):
+    """Finds the flattest, largest underside of the model and returns the rotation that
+    lays it flat on the ground (-Y). Returns (matrix_as_9_tuple, corrected_angle_deg)."""
+    verts = np.asarray(vertices, dtype=float)
+    if len(verts) > 300_000:  # the hull of a sample is plenty for finding the base plane
+        rng = np.random.default_rng(0)
+        verts = verts[rng.choice(len(verts), 300_000, replace=False)]
+
+    pts = verts @ user_rotation(rot_steps).T
+    hull = ConvexHull(pts)
+    normals = hull.equations[:, :3]
+    tri = pts[hull.simplices]
+    areas = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+
+    ok = -normals[:, 1] >= np.cos(np.radians(max_tilt_deg))
+    if not ok.any():
+        return IDENTITY9, 0.0
+
+    cand = normals[ok]
+    _, inv = np.unique(np.round(cand, 2), axis=0, return_inverse=True)
+    inv = inv.ravel()
+    best = int(np.argmax(np.bincount(inv, weights=areas[ok])))
+    n = cand[inv == best].mean(axis=0)
+    n /= np.linalg.norm(n)
+
+    R = _rotation_between(n, [0.0, -1.0, 0.0])
+    angle = float(np.degrees(np.arccos(np.clip(-n[1], -1.0, 1.0))))
+    return tuple(R.reshape(-1).tolist()), angle
+
+
+# =============================================================================
+# Colors
+# =============================================================================
+
+def extract_vertex_colors(mesh: trimesh.Trimesh) -> Optional[np.ndarray]:
     """Attempts to extract (V, 3) uint8 RGB vertex colors from a trimesh object."""
     try:
         visual = mesh.visual
         if visual.kind == "texture":
             visual = visual.to_color()
-        if hasattr(visual, "vertex_colors") and visual.vertex_colors is not None:
-            vc = np.asarray(visual.vertex_colors)
+        vc = getattr(visual, "vertex_colors", None)
+        if vc is not None:
+            vc = np.asarray(vc)
             if vc.ndim == 2 and len(vc) == len(mesh.vertices) and vc.shape[1] >= 3:
                 return vc[:, :3].astype(np.uint8)
     except Exception:
@@ -217,7 +318,7 @@ def extract_vertex_colors(mesh: trimesh.Trimesh):
 
 
 def _visual_defined(mesh) -> bool:
-    """True when the mesh actually carries colors or a texture (not just trimesh's default grey)."""
+    """True when the mesh really carries colors or a texture (not trimesh's default grey)."""
     try:
         defined = getattr(mesh.visual, "defined", None)
         return True if defined is None else bool(defined)
@@ -228,8 +329,7 @@ def _visual_defined(mesh) -> bool:
 def sample_block_colors(mesh, voxel_grid, raw_coords) -> np.ndarray:
     """Colors each voxel from the real surface appearance.
 
-    1) Dense surface samples that carry true texture/vertex colors (textures are looked up
-       through the UVs at each sample), then nearest-sample per voxel.
+    1) Dense surface samples carrying true texture/vertex colors, nearest sample per voxel.
     2) Fallback: nearest vertex color.
     3) Fallback: neutral default.
     """
@@ -273,9 +373,12 @@ def quantize_colors(colors: np.ndarray, n_colors: int) -> np.ndarray:
     take = min(len(colors), 60_000)
     sample = colors[rng.choice(len(colors), take, replace=False)].astype(float)
     try:
-        centers, _ = kmeans2(sample, n_colors, minit="++", seed=0)
-    except TypeError:
-        centers, _ = kmeans2(sample, n_colors, minit="points")
+        try:
+            centers, _ = kmeans2(sample, n_colors, minit="++", seed=0)
+        except TypeError:
+            centers, _ = kmeans2(sample, n_colors, minit="points")
+    except Exception:
+        return colors  # k-means can fail on degenerate samples; keep the original paint
     centers = centers[~np.isnan(centers).any(axis=1)]
     if len(centers) == 0:
         return colors
@@ -284,81 +387,16 @@ def quantize_colors(colors: np.ndarray, n_colors: int) -> np.ndarray:
     return palette[inv]
 
 
-def _axis_rot(axis: int, degrees: float) -> np.ndarray:
-    a = np.radians(degrees)
-    c, s = np.cos(a), np.sin(a)
-    if axis == 0:
-        return np.array([[1, 0, 0], [0, c, -s], [0, s, c]], dtype=float)
-    if axis == 1:
-        return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]], dtype=float)
-    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]], dtype=float)
-
-
-def _rotation_between(a, b) -> np.ndarray:
-    """Smallest rotation matrix taking direction a onto direction b."""
-    a = np.asarray(a, dtype=float) / np.linalg.norm(a)
-    b = np.asarray(b, dtype=float) / np.linalg.norm(b)
-    v = np.cross(a, b)
-    c = float(np.dot(a, b))
-    s = float(np.linalg.norm(v))
-    if s < 1e-9:
-        if c > 0:
-            return np.eye(3)
-        axis = np.cross(a, [1.0, 0.0, 0.0])
-        if np.linalg.norm(axis) < 1e-6:
-            axis = np.cross(a, [0.0, 1.0, 0.0])
-        axis /= np.linalg.norm(axis)
-        return 2.0 * np.outer(axis, axis) - np.eye(3)
-    vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
-    return np.eye(3) + vx + vx @ vx * ((1.0 - c) / (s * s))
-
-
-def compute_level_matrix(vertices, rot_steps, max_tilt_deg=60.0):
-    """Finds the flattest, largest underside of the model and returns the rotation that
-    lays it flat on the ground (-Y). Returns (matrix_as_9_tuple, corrected_angle_deg)."""
-    verts = np.asarray(vertices, dtype=float)
-    if len(verts) > 300_000:  # hull of a sample is plenty for finding the base plane
-        rng = np.random.default_rng(0)
-        verts = verts[rng.choice(len(verts), 300_000, replace=False)]
-
-    user = np.eye(3)
-    for axis, steps in enumerate(rot_steps):
-        if steps % 4:
-            user = _axis_rot(axis, 90 * steps) @ user
-    pts = verts @ user.T
-
-    hull = ConvexHull(pts)
-    normals = hull.equations[:, :3]
-    tri = pts[hull.simplices]
-    areas = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
-
-    downness = -normals[:, 1]
-    ok = downness >= np.cos(np.radians(max_tilt_deg))
-    if not ok.any():
-        return IDENTITY9, 0.0
-
-    cand = normals[ok]
-    keys = np.round(cand, 2)
-    _, inv = np.unique(keys, axis=0, return_inverse=True)
-    inv = inv.ravel()
-    area_sum = np.bincount(inv, weights=areas[ok])
-    best = int(np.argmax(area_sum))
-    n = cand[inv == best].mean(axis=0)
-    n /= np.linalg.norm(n)
-
-    R = _rotation_between(n, [0.0, -1.0, 0.0])
-    angle = float(np.degrees(np.arccos(np.clip(-n[1], -1.0, 1.0))))
-    return tuple(R.reshape(-1).tolist()), angle
-
+# =============================================================================
+# Voxelization & shape cleanup
+# =============================================================================
 
 def smooth_add_blocks(mat: np.ndarray, strength: int, mode: int) -> np.ndarray:
     """Add-only shape smoothing on the solid voxel volume (never removes a block).
 
     mode 0 - neighborhood fill: an empty cell becomes solid when at least 15 of its 26
-             neighbors are solid. That fills notches and stepped concave corners, and
-             leaves flat faces and convex edges alone. Each pass can ripple further.
-    mode 1 - morphological closing: dilate then erode, which bridges dents and narrow
-             gaps up to about `strength` blocks wide.
+             neighbors are solid. Fills notches and stepped concave corners.
+    mode 1 - morphological closing: dilate then erode; bridges dents and narrow gaps.
     """
     if strength <= 0 or not mat.any():
         return mat
@@ -407,19 +445,12 @@ def fill_gaps_under_base(coords, colors, gap):
     return np.vstack([coords] + add_c), np.vstack([colors] + add_col)
 
 
-def voxelize_mesh(base_mesh, target_length, fit_axis, hollow, thickness, min_island, rot_steps,
-                  level_tilt=None, flat_gap=0, smooth=(0, 0)):
+def voxelize_mesh(base_mesh, target_length, fit_axis, hollow, thickness, min_island,
+                  rot_steps, level_tilt=None, flat_gap=0, smooth=(0, 0)) -> VoxelResult:
     """Rotates, scales, voxelizes, cleans and colors the mesh. Returns centered coords + colors."""
     mesh = base_mesh.copy()
 
-    rx, ry, rz = rot_steps
-    if rx % 4:
-        mesh.apply_transform(trimesh.transformations.rotation_matrix(np.radians(90 * rx), [1, 0, 0]))
-    if ry % 4:
-        mesh.apply_transform(trimesh.transformations.rotation_matrix(np.radians(90 * ry), [0, 1, 0]))
-    if rz % 4:
-        mesh.apply_transform(trimesh.transformations.rotation_matrix(np.radians(90 * rz), [0, 0, 1]))
-
+    R = user_rotation(rot_steps)
     if level_tilt is not None:
         level9, tx, tz = level_tilt
         L = np.array(level9, dtype=float).reshape(3, 3)
@@ -427,15 +458,17 @@ def voxelize_mesh(base_mesh, target_length, fit_axis, hollow, thickness, min_isl
             L = _axis_rot(0, tx) @ L
         if tz:
             L = _axis_rot(2, tz) @ L
-        if not np.allclose(L, np.eye(3)):
-            M = np.eye(4)
-            M[:3, :3] = L
-            mesh.apply_transform(M)
+        R = L @ R
+    if not np.allclose(R, np.eye(3)):
+        M = np.eye(4)
+        M[:3, :3] = R
+        mesh.apply_transform(M)
 
     extents = np.asarray(mesh.extents, dtype=float)
     ref = extents.max() if fit_axis < 0 else extents[fit_axis]
     if ref <= 0:
-        return np.empty((0, 3), dtype=int), np.empty((0, 3), dtype=np.uint8), float(target_length), False
+        return VoxelResult(np.empty((0, 3), dtype=int), np.empty((0, 3), dtype=np.uint8),
+                           float(target_length), False)
 
     scale = target_length / ref
     # Memory guard: a thin model fitted by a short axis can imply a gigantic grid.
@@ -453,7 +486,8 @@ def voxelize_mesh(base_mesh, target_length, fit_axis, hollow, thickness, min_isl
     mat = smooth_add_blocks(mat, int(smooth[0]), int(smooth[1]))
 
     if hollow:
-        eroded = binary_erosion(mat, structure=generate_binary_structure(3, 1), iterations=max(1, thickness))
+        eroded = binary_erosion(mat, structure=generate_binary_structure(3, 1),
+                                iterations=max(1, thickness))
         mat = mat & ~eroded
 
     if min_island > 0 and mat.any():
@@ -467,7 +501,7 @@ def voxelize_mesh(base_mesh, target_length, fit_axis, hollow, thickness, min_isl
 
     raw_coords = np.argwhere(mat)
     if len(raw_coords) == 0:
-        return raw_coords, np.empty((0, 3), dtype=np.uint8), eff_length, clamped
+        return VoxelResult(raw_coords, np.empty((0, 3), dtype=np.uint8), eff_length, clamped)
 
     block_colors = sample_block_colors(mesh, voxel_grid, raw_coords)
 
@@ -476,42 +510,54 @@ def voxelize_mesh(base_mesh, target_length, fit_axis, hollow, thickness, min_isl
     coords[:, 1] -= int(np.min(coords[:, 1]))
     coords[:, 2] -= int(np.mean(coords[:, 2]))
     coords, block_colors = fill_gaps_under_base(coords, block_colors, flat_gap)
-    return coords, block_colors, eff_length, clamped
+    return VoxelResult(coords, block_colors, eff_length, clamped)
 
 
 def voxelize_safe(mesh, length, fit_axis, hollow, thickness, min_island, rot, max_parts,
                   level_tilt=None, flat_gap=0, smooth=(0, 0)):
     """Voxelizes with automatic fallbacks so any model size loads without crashing.
 
-    - Dense grid is capped (MAX_GRID_CELLS).
+    - The dense grid is capped (MAX_GRID_CELLS).
     - If the block count exceeds `max_parts`, resolution is lowered until it fits.
     Returns (coords, colors, notes, final_length).
     """
-    notes = []
+    notes: list[str] = []
     target = float(length)
     coords = colors = None
-    for attempt in range(6):
+    for _ in range(6):
         coords, colors, eff, clamped = voxelize_mesh(
-            mesh, target, fit_axis, hollow, thickness, min_island, rot, level_tilt, flat_gap, smooth
+            mesh, target, fit_axis, hollow, thickness, min_island, rot,
+            level_tilt, flat_gap, smooth,
         )
         if clamped:
             notes.append(f"Grid capped: size reduced to ~{eff:.0f} blocks to protect memory.")
         if max_parts <= 0 or len(coords) <= max_parts or len(coords) == 0:
             target = eff
             break
-        exponent = 0.5 if hollow else 1.0 / 3.0
+        exponent = 0.5 if hollow else 1.0 / 3.0  # shell blocks ~ L^2, solid blocks ~ L^3
         new_target = max(4.0, eff * (max_parts / len(coords)) ** exponent * 0.97)
         notes.append(
-            f"{len(coords):,} blocks exceeded the {max_parts:,} budget; retrying at ~{new_target:.0f} blocks."
+            f"{len(coords):,} blocks exceeded the {max_parts:,} budget; "
+            f"retrying at ~{new_target:.0f} blocks."
         )
         if new_target >= eff:
             target = eff
             break
         target = new_target
-    if abs(target - length) > 1.0:
+
+    if len(coords) == 0:
+        notes.append(
+            "No blocks were produced. Try a different 'Fit size to' axis, a larger size, "
+            "or turn off 'Remove islands'."
+        )
+    elif abs(target - length) > 1.0:
         notes.append(f"Final resolution: ~{target:.0f} blocks (requested {length}).")
     return coords, colors, notes, target
 
+
+# =============================================================================
+# Wedge / pyramid detection
+# =============================================================================
 
 def _shift(arr: np.ndarray, d) -> np.ndarray:
     """Returns out where out[i] = arr[i + d]; zero outside the array."""
@@ -535,28 +581,56 @@ def _neg(d):
     return tuple(-k for k in d)
 
 
-def detect_smoothing_parts(coords, block_colors, use_wedges, use_pyramids, exterior_only):
-    """Fully vectorized detection of 3-way pyramid corners and 2-way wedge staircases."""
-    empty_c = np.empty((0, 3), dtype=int)
-    empty_r = np.empty((0, 3, 3), dtype=int)
-    empty_col = np.empty((0, 3), dtype=np.uint8)
+def _add(a, b):
+    return tuple(x + y for x, y in zip(a, b))
 
-    if len(coords) == 0 or (not use_wedges and not use_pyramids):
-        return empty_c, empty_r, empty_col, empty_c, empty_r, empty_col
 
-    PAD = 2
+def _make_grids(coords, colors):
+    """Padded occupancy + color grids. Returns (occ, cgrid, mn, index_tuple)."""
     mn = coords.min(axis=0)
     sh = coords - mn + PAD
     shape = tuple(int(s) for s in (sh.max(axis=0) + PAD + 1))
     idx_t = tuple(sh.T)
-
     occ = np.zeros(shape, dtype=bool)
     occ[idx_t] = True
     cgrid = np.zeros(shape + (3,), dtype=np.uint8)
-    cgrid[idx_t] = block_colors
+    cgrid[idx_t] = colors
+    return occ, cgrid, mn, idx_t
 
+
+class _Collector:
+    """Accumulates detected parts and builds a PartSet."""
+
+    def __init__(self, mn):
+        self.mn = mn
+        self.c, self.r, self.col = [], [], []
+
+    def add(self, idx, rot, colors):
+        self.c.append(idx - PAD + self.mn)
+        self.r.append(np.broadcast_to(rot, (len(idx), 3, 3)).copy())
+        self.col.append(colors)
+
+    def build(self) -> PartSet:
+        if not self.c:
+            return PartSet.empty()
+        return PartSet(
+            np.concatenate(self.c).astype(np.int64),
+            np.concatenate(self.r).astype(np.int64),
+            np.concatenate(self.col).astype(np.uint8),
+        )
+
+
+def detect_smoothing_parts(coords, block_colors, use_wedges, use_pyramids, exterior_only):
+    """Vectorized detection of 3-way pyramid corners and 2-way wedge staircases.
+
+    Fills empty cells next to the model with wedges/pyramids. Returns (wedges, pyramids).
+    """
+    if len(coords) == 0 or (not use_wedges and not use_pyramids):
+        return PartSet.empty(), PartSet.empty()
+
+    occ, cgrid, mn, _ = _make_grids(coords, block_colors)
     nb = {d: _shift(occ, d) for d in AXIS_DIRS}
-    adj = np.zeros(shape, dtype=bool)
+    adj = np.zeros_like(occ)
     for d in AXIS_DIRS:
         adj |= nb[d]
 
@@ -566,9 +640,8 @@ def detect_smoothing_parts(coords, block_colors, use_wedges, use_pyramids, exter
     else:
         cand = (~occ) & adj
 
-    placed = np.zeros(shape, dtype=bool)
-    p_c, p_r, p_col = [], [], []
-    w_c, w_r, w_col = [], [], []
+    placed = np.zeros_like(occ)
+    pyr, wed = _Collector(mn), _Collector(mn)
 
     if use_pyramids:
         for u, v, w in ORTHOGONAL_TRIPLES:
@@ -579,74 +652,43 @@ def detect_smoothing_parts(coords, block_colors, use_wedges, use_pyramids, exter
             )
             idx = np.argwhere(cond)
             if len(idx):
-                rot = pyramid_rotation_matrix(u, v, w)
-                p_c.append(idx - PAD + mn)
-                p_r.append(np.broadcast_to(rot, (len(idx), 3, 3)).copy())
-                p_col.append(cgrid[tuple((idx + np.array(u)).T)])
+                pyr.add(idx, pyramid_rotation_matrix(u, v, w), cgrid[tuple((idx + np.array(u)).T)])
                 placed |= cond
 
     if use_wedges:
         for u, v in ORTHOGONAL_PAIRS:
-            diag = _shift(occ, tuple(a + b for a, b in zip(u, v)))
+            diag = _shift(occ, _add(u, v))
             cond = cand & ~placed & nb[u] & nb[v] & diag & ~nb[_neg(u)] & ~nb[_neg(v)]
             idx = np.argwhere(cond)
             if len(idx):
-                rot = wedge_rotation_matrix(u, v)
-                w_c.append(idx - PAD + mn)
-                w_r.append(np.broadcast_to(rot, (len(idx), 3, 3)).copy())
-                w_col.append(cgrid[tuple((idx + np.array(u)).T)])
+                wed.add(idx, wedge_rotation_matrix(u, v), cgrid[tuple((idx + np.array(u)).T)])
                 placed |= cond
 
-    def cat(lst, empty, dtype):
-        return np.concatenate(lst).astype(dtype) if lst else empty
-
-    return (
-        cat(w_c, empty_c, int), cat(w_r, empty_r, int), cat(w_col, empty_col, np.uint8),
-        cat(p_c, empty_c, int), cat(p_r, empty_r, int), cat(p_col, empty_col, np.uint8),
-    )
+    return wed.build(), pyr.build()
 
 
 def detect_edge_rounding(coords, block_colors, use_edges, use_corners):
     """Rounds convex outer edges/corners by swapping blocks for wedges/pyramids.
 
     A block on a straight convex edge (two outward faces exposed, the edge continuing on
-    both sides) becomes a 02_wedge whose slope faces outward. A block on a convex 3-way
-    corner becomes a 03_pyramid. Only exterior surfaces are touched.
+    both sides) becomes a wedge whose slope faces outward. A block on a convex 3-way
+    corner becomes a pyramid. Only exterior surfaces are touched.
 
-    Returns (keep_mask_for_blocks, (wedge_coords, wedge_rots, wedge_cols),
-             (pyr_coords, pyr_rots, pyr_cols)).
+    Returns (keep_mask_for_blocks, wedges, pyramids).
     """
-    empty_c = np.empty((0, 3), dtype=int)
-    empty_r = np.empty((0, 3, 3), dtype=int)
-    empty_col = np.empty((0, 3), dtype=np.uint8)
     keep = np.ones(len(coords), dtype=bool)
-    nothing = (keep, (empty_c, empty_r, empty_col), (empty_c, empty_r, empty_col))
     if len(coords) == 0 or not (use_edges or use_corners):
-        return nothing
+        return keep, PartSet.empty(), PartSet.empty()
 
-    PAD = 2
-    mn = coords.min(axis=0)
-    sh = coords - mn + PAD
-    shape = tuple(int(s) for s in (sh.max(axis=0) + PAD + 1))
-    idx_t = tuple(sh.T)
-
-    occ = np.zeros(shape, dtype=bool)
-    occ[idx_t] = True
-    cgrid = np.zeros(shape + (3,), dtype=np.uint8)
-    cgrid[idx_t] = block_colors
-
+    occ, cgrid, mn, idx_t = _make_grids(coords, block_colors)
     labeled, _ = nd_label(~occ)
     ext = labeled == labeled[0, 0, 0]
 
     nb = {d: _shift(occ, d) for d in AXIS_DIRS}
     nbx = {d: _shift(ext, d) for d in AXIS_DIRS}
 
-    def add(a, b):
-        return tuple(x + y for x, y in zip(a, b))
-
-    placed = np.zeros(shape, dtype=bool)
-    p_c, p_r, p_col = [], [], []
-    w_c, w_r, w_col = [], [], []
+    placed = np.zeros_like(occ)
+    pyr, wed = _Collector(mn), _Collector(mn)
 
     if use_corners:
         for u, v, w in ORTHOGONAL_TRIPLES:
@@ -655,14 +697,11 @@ def detect_edge_rounding(coords, block_colors, use_edges, use_corners):
                 occ & ~placed
                 & nbx[u] & nbx[v] & nbx[w]
                 & nb[nu] & nb[nv] & nb[nw]
-                & ~_shift(occ, add(u, v)) & ~_shift(occ, add(u, w)) & ~_shift(occ, add(v, w))
+                & ~_shift(occ, _add(u, v)) & ~_shift(occ, _add(u, w)) & ~_shift(occ, _add(v, w))
             )
             idx = np.argwhere(cond)
             if len(idx):
-                rot = pyramid_rotation_matrix(nu, nv, nw)
-                p_c.append(idx - PAD + mn)
-                p_r.append(np.broadcast_to(rot, (len(idx), 3, 3)).copy())
-                p_col.append(cgrid[tuple(idx.T)])
+                pyr.add(idx, pyramid_rotation_matrix(nu, nv, nw), cgrid[tuple(idx.T)])
                 placed |= cond
 
     if use_edges:
@@ -673,29 +712,20 @@ def detect_edge_rounding(coords, block_colors, use_edges, use_corners):
             em = _neg(ep)
             cond = (
                 occ & ~placed
-                & nbx[u] & nbx[v] & ~_shift(occ, add(u, v))
+                & nbx[u] & nbx[v] & ~_shift(occ, _add(u, v))
                 & nb[nu] & nb[nv] & nb[ep] & nb[em]
             )
             idx = np.argwhere(cond)
             if len(idx):
-                rot = wedge_rotation_matrix(nu, nv)
-                w_c.append(idx - PAD + mn)
-                w_r.append(np.broadcast_to(rot, (len(idx), 3, 3)).copy())
-                w_col.append(cgrid[tuple(idx.T)])
+                wed.add(idx, wedge_rotation_matrix(nu, nv), cgrid[tuple(idx.T)])
                 placed |= cond
 
-    def cat(lst, empty, dtype):
-        return np.concatenate(lst).astype(dtype) if lst else empty
-
-    keep = ~placed[idx_t]
-    return (
-        keep,
-        (cat(w_c, empty_c, int), cat(w_r, empty_r, int), cat(w_col, empty_col, np.uint8)),
-        (cat(p_c, empty_c, int), cat(p_r, empty_r, int), cat(p_col, empty_col, np.uint8)),
-    )
+    return ~placed[idx_t], wed.build(), pyr.build()
 
 
-# --- Vectorized PyVista Mesh Builders ---
+# =============================================================================
+# Preview mesh builders (vectorized PyVista)
+# =============================================================================
 
 def build_blocks_polydata(coords: np.ndarray, colors):
     """Builds cube geometry, culling faces hidden between neighbouring blocks."""
@@ -710,11 +740,10 @@ def build_blocks_polydata(coords: np.ndarray, colors):
     for k, d in enumerate(CUBE_FACE_DIRS):
         visible[:, k] = ~grid[sh[:, 0] + d[0], sh[:, 1] + d[1], sh[:, 2] + d[2]]
 
-    # Drop fully buried blocks entirely so vertex memory scales with the surface only.
+    # Drop fully buried blocks so vertex memory scales with the surface only.
     keep = visible.any(axis=1)
     if not keep.all():
-        coords = coords[keep]
-        visible = visible[keep]
+        coords, visible = coords[keep], visible[keep]
         if colors is not None:
             colors = colors[keep]
         n = len(coords)
@@ -725,70 +754,73 @@ def build_blocks_polydata(coords: np.ndarray, colors):
     offsets = (np.arange(n, dtype=np.int32) * 8)[:, None, None]
     faces = np.broadcast_to(CUBE_FACES, (n, 6, 5)).copy()
     faces[:, :, 1:] += offsets
-    faces = faces[visible]
-    mesh = pv.PolyData(verts, faces.reshape(-1))
+    mesh = pv.PolyData(verts, faces[visible].reshape(-1))
     if colors is not None:
         mesh.cell_data["rgb"] = np.repeat(colors, 6, axis=0)[visible.reshape(-1)]
     return mesh
 
 
-def build_rotated_polydata(coords, rots, template_verts, template_faces, colors):
-    m = len(coords)
-    n_verts = len(template_verts)
-    n_faces = len(template_faces)
-    rotated = np.einsum("nij,kj->nki", rots.astype(np.float32), template_verts)
-    verts = (rotated + coords[:, None, :].astype(np.float32)).reshape(-1, 3)
+def build_rotated_polydata(parts: PartSet, template_verts, template_faces, use_colors: bool):
+    m = parts.count
+    n_verts, n_faces = len(template_verts), len(template_faces)
+    rotated = np.einsum("nij,kj->nki", parts.rots.astype(np.float32), template_verts)
+    verts = (rotated + parts.coords[:, None, :].astype(np.float32)).reshape(-1, 3)
     offsets = (np.arange(m, dtype=np.int32) * n_verts)[:, None, None]
     faces = np.broadcast_to(template_faces, (m, n_faces, 4)).copy()
     faces[:, :, 1:] += offsets
     mesh = pv.PolyData(verts, faces.reshape(-1))
-    if colors is not None:
-        mesh.cell_data["rgb"] = np.repeat(colors, n_faces, axis=0)
+    if use_colors:
+        mesh.cell_data["rgb"] = np.repeat(parts.colors, n_faces, axis=0)
     return mesh
 
 
-# --- Stormworks XML Export ---
+# =============================================================================
+# Stormworks XML export
+# =============================================================================
 
-def export_stormworks_xml(
-    block_coords, block_colors, wedge_coords, wedge_rots, wedge_colors,
-    pyr_coords, pyr_rots, pyr_colors, export_paint, output_path,
-):
-    """Streams XML straight to disk (an in-memory ElementTree explodes on huge vehicles)."""
+def export_stormworks_xml(block_coords, block_colors, wedges: PartSet, pyramids: PartSet,
+                          export_paint: bool, output_path: str) -> None:
+    """Streams XML straight to disk (an in-memory tree explodes on huge vehicles)."""
 
-    def part_line(part_id, x, y, z, rot_str, rgb):
-        bc = ""
-        if export_paint:
-            bc = f' bc="{int(rgb[0]):02x}{int(rgb[1]):02x}{int(rgb[2]):02x}"'
+    def part_line(part_id, xyz, rot_str, rgb):
+        bc = f' bc="{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"' if export_paint else ""
         return (
             f'        <c d="{part_id}">\n'
             f'          <o r="{rot_str}" sc="6"{bc}>\n'
-            f'            <vp x="{int(x)}" y="{int(y)}" z="{int(z)}" />\n'
+            f'            <vp x="{xyz[0]}" y="{xyz[1]}" z="{xyz[2]}" />\n'
             f"          </o>\n"
             f"        </c>\n"
         )
 
     id_rot = "1,0,0,0,1,0,0,0,1"
+    flush_at = 20_000
+
     with open(output_path, "w", encoding="utf-8", newline="\n", buffering=1 << 20) as f:
         f.write("<?xml version='1.0' encoding='UTF-8'?>\n")
         f.write('<vehicle data_version="3" bodies_id="1">\n  <authors />\n  <bodies>\n')
         f.write('    <body unique_id="1">\n      <components>\n')
 
-        buf = []
-        for (x, y, z), rgb in zip(block_coords.tolist(), block_colors):
-            buf.append(part_line("01_block", x, y, z, id_rot, rgb))
-            if len(buf) >= 20000:
+        buf: list[str] = []
+
+        def push(line):
+            buf.append(line)
+            if len(buf) >= flush_at:
                 f.write("".join(buf))
                 buf.clear()
-        for (x, y, z), rot, rgb in zip(wedge_coords.tolist(), wedge_rots, wedge_colors):
-            buf.append(part_line("02_wedge", x, y, z, ",".join(map(str, rot.reshape(-1).tolist())), rgb))
-        for (x, y, z), rot, rgb in zip(pyr_coords.tolist(), pyr_rots, pyr_colors):
-            buf.append(part_line("03_pyramid", x, y, z, ",".join(map(str, rot.reshape(-1).tolist())), rgb))
+
+        for xyz, rgb in zip(np.asarray(block_coords).tolist(), np.asarray(block_colors).tolist()):
+            push(part_line("01_block", xyz, id_rot, rgb))
+        for part_id, ps in (("02_wedge", wedges), ("03_pyramid", pyramids)):
+            for xyz, rot, rgb in zip(ps.coords.tolist(), ps.rots, ps.colors.tolist()):
+                push(part_line(part_id, xyz, ",".join(map(str, rot.reshape(-1).tolist())), rgb))
         f.write("".join(buf))
 
         f.write("      </components>\n    </body>\n  </bodies>\n  <logic_node_links />\n</vehicle>\n")
 
 
-# --- FBX & Multi-Part Loading ---
+# =============================================================================
+# Model loading (incl. FBX fallbacks)
+# =============================================================================
 
 _BLENDER_SCRIPT = (
     "import bpy,sys\n"
@@ -811,6 +843,7 @@ def _load_fbx_via_assimp_py(path: str):
     scene = assimp_py.ImportFile(path, flags)
     materials = getattr(scene, "materials", []) or []
 
+    # Collision proxies and lower LODs would only add duplicate geometry.
     skip_tokens = ("lod1", "lod2", "lod3", "ucx_", "ubx_", "usp_", "collision", "collider", "proxy")
     seen_signatures = set()
     parts = []
@@ -873,7 +906,7 @@ def _load_fbx_via_assimp_py(path: str):
         tm.visual = trimesh.visual.ColorVisuals(tm, vertex_colors=colors)
         parts.append((name, tm))
 
-    return parts if parts else None
+    return parts or None
 
 
 def _load_fbx_via_fbxloader(path: str):
@@ -928,7 +961,7 @@ def _load_fbx_via_pyassimp(path: str):
 
         def walk(node, parent_tf):
             tf = parent_tf @ np.asarray(node.transformation, dtype=float)
-            for idx, m in enumerate(node.meshes):
+            for m in node.meshes:
                 verts = np.asarray(m.vertices, dtype=float)
                 faces = np.asarray(m.faces, dtype=np.int64)
                 if len(verts) == 0 or len(faces) == 0 or faces.shape[1] != 3:
@@ -950,7 +983,7 @@ def _load_fbx_via_pyassimp(path: str):
                 walk(child, tf)
 
         walk(scene.rootnode, np.eye(4))
-    return parts if parts else None
+    return parts or None
 
 
 def _scene_to_parts(loaded, fallback_name: str):
@@ -974,8 +1007,7 @@ def load_mesh_parts(path: str):
     """Loads a 3D file and returns a list of (name, Trimesh) parts."""
     fallback_name = os.path.splitext(os.path.basename(path))[0]
     if os.path.splitext(path)[1].lower() != ".fbx":
-        loaded = trimesh.load(path)
-        return _scene_to_parts(loaded, fallback_name)
+        return _scene_to_parts(trimesh.load(path), fallback_name)
 
     loaders = (
         ("assimp-py", _load_fbx_via_assimp_py),
@@ -996,20 +1028,22 @@ def load_mesh_parts(path: str):
         except Exception as exc:
             errors.append(f"{name}: {exc}")
 
-    detail = f" ({'; '.join(errors)})" if errors else ""
+    detail = f"\n\nDetails: {'; '.join(errors)}" if errors else ""
     raise ValueError(
         "FBX support needs a loader. Install one of:\n"
         "  - pip install assimp-py  (recommended)\n"
         "  - pip install fbxloader  (binary FBX geometry only)\n"
         "  - the assimp CLI or Blender on PATH\n"
-        f"Alternatively export the model as .glb/.obj.{detail}"
+        f"Alternatively export the model as .glb or .obj.{detail}"
     )
 
 
-# --- Background workers ---
+# =============================================================================
+# Background workers
+# =============================================================================
 
 class VoxelWorker(QThread):
-    """Runs voxelization + smoothing off the UI thread. Result is stored on the object."""
+    """Runs voxelization + smoothing off the UI thread. The result is stored on the object."""
 
     def __init__(self, mesh, params: BuildParams, cache):
         super().__init__()
@@ -1035,35 +1069,34 @@ class VoxelWorker(QThread):
                     (p.smooth_strength, p.smooth_mode),
                 )
                 reused = False
+
             out_colors = quantize_colors(colors, p.palette)
-            smooth = detect_smoothing_parts(coords, out_colors, p.wedges, p.pyramids, p.ext_only)
+            wedges, pyramids = detect_smoothing_parts(
+                coords, out_colors, p.wedges, p.pyramids, p.ext_only
+            )
             out_coords = coords
             if p.round_edges or p.round_corners:
-                keep, (rw_c, rw_r, rw_col), (rp_c, rp_r, rp_col) = detect_edge_rounding(
+                keep, r_wedges, r_pyramids = detect_edge_rounding(
                     coords, out_colors, p.round_edges, p.round_corners
                 )
                 out_coords, out_colors = coords[keep], out_colors[keep]
-                smooth = (
-                    np.concatenate((smooth[0], rw_c)), np.concatenate((smooth[1], rw_r)),
-                    np.concatenate((smooth[2], rw_col)),
-                    np.concatenate((smooth[3], rp_c)), np.concatenate((smooth[4], rp_r)),
-                    np.concatenate((smooth[5], rp_col)),
-                )
+                wedges = PartSet.merge(wedges, r_wedges)
+                pyramids = PartSet.merge(pyramids, r_pyramids)
+
             self.result = {
                 "key": key,
                 "coords": coords,      # unrounded voxels: what the cache stores
                 "colors": colors,
                 "blocks": (out_coords, out_colors),
-                "smooth": smooth,
+                "wedges": wedges,
+                "pyramids": pyramids,
                 "reused": reused,
                 "notes": notes,
                 "elapsed": time.perf_counter() - t0,
             }
         except MemoryError:
-            self.error = (
-                "Out of memory. Lower the size, enable Hollow Shell, or set a part budget."
-            )
-        except Exception as exc:  # reported to the UI thread
+            self.error = "Out of memory. Lower the size, enable Hollow Shell, or set a part budget."
+        except Exception as exc:  # reported on the UI thread
             self.error = str(exc) or exc.__class__.__name__
 
 
@@ -1075,13 +1108,16 @@ class LoadWorker(QThread):
         self.path = path
         self.parts = []
         self.error = None
-        self.note = ""
+        self.notes: list[str] = []
 
     def run(self):
         try:
             parts = load_mesh_parts(self.path)
             if not parts:
-                raise ValueError("Selected file does not contain a valid 3D mesh.")
+                raise ValueError(
+                    "The file does not contain a usable 3D mesh (point clouds and empty "
+                    "scenes are not supported)."
+                )
             cleaned = []
             for name, tm in parts:
                 if len(tm.faces) > DECIMATE_ABOVE:
@@ -1090,9 +1126,9 @@ class LoadWorker(QThread):
                         simplified = tm.simplify_quadric_decimation(face_count=DECIMATE_ABOVE // 2)
                         if len(simplified.faces) > 0:
                             tm = simplified
-                            self.note = f"Simplified '{name}': {before:,} → {len(tm.faces):,} faces."
+                            self.notes.append(f"Simplified '{name}': {before:,} → {len(tm.faces):,} faces.")
                     except Exception:
-                        self.note = "Very dense mesh (could not simplify); voxelizing as-is."
+                        self.notes.append(f"'{name}' is very dense and could not be simplified.")
                 cleaned.append((name, tm))
             self.parts = cleaned
         except MemoryError:
@@ -1101,12 +1137,65 @@ class LoadWorker(QThread):
             self.error = str(exc) or exc.__class__.__name__
 
 
-# --- Styling ---
+# =============================================================================
+# Collapsible section widget
+# =============================================================================
+
+class CollapsibleSection(QFrame):
+    """A bordered section with a clickable header that expands or collapses its content."""
+
+    def __init__(self, title: str, expanded: bool = True, parent=None):
+        super().__init__(parent)
+        self.setObjectName("collapsibleSection")
+        self._title = title
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSpacing(4)
+
+        self.toggle_btn = QPushButton()
+        self.toggle_btn.setObjectName("sectionHeader")
+        self.toggle_btn.setCheckable(True)
+        self.toggle_btn.setChecked(expanded)
+        self.toggle_btn.toggled.connect(self._on_toggled)
+        outer.addWidget(self.toggle_btn)
+
+        self.content = QWidget()
+        self.content_layout = QVBoxLayout(self.content)
+        self.content_layout.setContentsMargins(2, 4, 2, 2)
+        self.content_layout.setSpacing(4)
+        outer.addWidget(self.content)
+
+        self._on_toggled(expanded)
+
+    def _on_toggled(self, expanded: bool):
+        arrow = "▾" if expanded else "▸"
+        self.toggle_btn.setText(f"{arrow}  {self._title}")
+        self.content.setVisible(expanded)
+
+    def is_expanded(self) -> bool:
+        return self.toggle_btn.isChecked()
+
+    def set_expanded(self, expanded: bool):
+        self.toggle_btn.setChecked(expanded)
+
+
+# =============================================================================
+# Styling
+# =============================================================================
 
 STYLE = """
 QMainWindow, QWidget { background: #1b2027; color: #d8dee6; font-size: 12px; }
 QGroupBox { border: 1px solid #2f3846; border-radius: 6px; margin-top: 10px; padding: 8px 6px 6px 6px; font-weight: 600; }
 QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #7fc8f8; }
+QGroupBox:disabled { color: #5d6877; }
+QFrame#collapsibleSection { border: 1px solid #2f3846; border-radius: 6px; margin-top: 4px; }
+QPushButton#sectionHeader {
+    background: transparent; border: none; text-align: left;
+    color: #7fc8f8; font-weight: 600; padding: 2px 4px;
+}
+QPushButton#sectionHeader:hover { color: #a7dbff; background: #232b36; }
+QPushButton#sectionHeader:disabled { color: #5d6877; }
 QPushButton { background: #2a3340; border: 1px solid #3a4658; border-radius: 5px; padding: 5px 8px; }
 QPushButton:hover { background: #344052; }
 QPushButton:pressed { background: #1f2833; }
@@ -1125,10 +1214,14 @@ QStatusBar { background: #151a20; }
 QProgressBar { border: 1px solid #3a4658; border-radius: 4px; background: #232b36; max-height: 12px; }
 QProgressBar::chunk { background: #7fc8f8; }
 QLabel#hint { color: #8793a3; font-size: 11px; }
+QLabel#desc { color: #8793a3; font-size: 10px; margin: 0 0 6px 2px; }
+QLabel#warn { color: #ffd166; font-size: 11px; }
 """
 
 
-# --- Desktop GUI Application ---
+# =============================================================================
+# Main window
+# =============================================================================
 
 class StormworksConverterGUI(QMainWindow):
     def __init__(self):
@@ -1137,25 +1230,29 @@ class StormworksConverterGUI(QMainWindow):
         self.resize(1320, 840)
         self.setAcceptDrops(True)
 
+        # Model state
         self.base_mesh = None
-        self.mesh_parts = []  # list of (name, trimesh.Trimesh)
-        self._load_note = ""
+        self.mesh_parts: list = []      # list of (name, trimesh.Trimesh)
+        self._load_notes: list[str] = []
         self.model_name = "vehicle"
         self.rot_steps = [0, 0, 0]
         self.level = IDENTITY9
-        self._worker = None
+
+        # UI helpers
+        self._desc_labels: list[QLabel] = []
+
+        # Background work
+        self._loader: Optional[LoadWorker] = None
+        self._worker: Optional[VoxelWorker] = None
         self._pending = False
         self._vox_cache = None
         self._first_render = True
 
+        # Build results
         self.block_coords = np.empty((0, 3), dtype=int)
         self.block_colors = np.empty((0, 3), dtype=np.uint8)
-        self.wedge_coords = np.empty((0, 3), dtype=int)
-        self.wedge_rots = np.empty((0, 3, 3), dtype=int)
-        self.wedge_colors = np.empty((0, 3), dtype=np.uint8)
-        self.pyr_coords = np.empty((0, 3), dtype=int)
-        self.pyr_rots = np.empty((0, 3, 3), dtype=int)
-        self.pyr_colors = np.empty((0, 3), dtype=np.uint8)
+        self.wedges = PartSet.empty()
+        self.pyramids = PartSet.empty()
 
         self.update_timer = QTimer(self)
         self.update_timer.setSingleShot(True)
@@ -1165,9 +1262,12 @@ class StormworksConverterGUI(QMainWindow):
         self._setup_ui()
         self._setup_menu()
         self._load_settings()
+        if self.ortho_cb.isChecked():
+            self.plotter.enable_parallel_projection()
+        self._show_welcome(True)
         self.statusBar().showMessage("Open or drag & drop a 3D model to begin.")
 
-    # ---------- UI ----------
+    # ------------------------------------------------------------------ UI
 
     def _setup_menu(self):
         file_menu = self.menuBar().addMenu("&File")
@@ -1191,15 +1291,44 @@ class StormworksConverterGUI(QMainWindow):
         reset_act.setShortcut(QKeySequence("Home"))
         reset_act.triggered.connect(self.reset_camera)
         view_menu.addAction(reset_act)
+        view_menu.addSeparator()
 
-    def _checkbox(self, text, checked, slot, layout, tip=""):
+        self.show_desc_act = QAction("Show Setting Descriptions", self)
+        self.show_desc_act.setCheckable(True)
+        self.show_desc_act.setChecked(True)
+        self.show_desc_act.toggled.connect(self._toggle_descriptions)
+        view_menu.addAction(self.show_desc_act)
+
+    def _desc(self, text: str, layout):
+        if not text:
+            return None
+        lbl = QLabel(text)
+        lbl.setObjectName("desc")
+        lbl.setWordWrap(True)
+        layout.addWidget(lbl)
+        self._desc_labels.append(lbl)
+        return lbl
+
+    def _toggle_descriptions(self, visible: bool):
+        for lbl in self._desc_labels:
+            lbl.setVisible(visible)
+
+    def _checkbox(self, text, checked, slot, layout, desc=""):
         cb = QCheckBox(text)
         cb.setChecked(checked)
         cb.toggled.connect(slot)
-        if tip:
-            cb.setToolTip(tip)
         layout.addWidget(cb)
+        self._desc(desc, layout)
         return cb
+
+    def _spin_row(self, layout, label, spin, desc=""):
+        row = QHBoxLayout()
+        row.addWidget(QLabel(label))
+        spin.valueChanged.connect(self.schedule_rebuild)
+        row.addWidget(spin)
+        layout.addLayout(row)
+        self._desc(desc, layout)
+        return spin
 
     def _setup_ui(self):
         central = QWidget()
@@ -1211,7 +1340,7 @@ class StormworksConverterGUI(QMainWindow):
         controls = QVBoxLayout(panel)
         controls.setContentsMargins(0, 0, 6, 0)
 
-        # 1. File
+        # 1. File ---------------------------------------------------------
         file_group = QGroupBox("1. Input Model")
         file_layout = QVBoxLayout(file_group)
         self.open_btn = QPushButton("Open 3D Model...")
@@ -1226,12 +1355,12 @@ class StormworksConverterGUI(QMainWindow):
         file_layout.addWidget(self.mesh_info)
         controls.addWidget(file_group)
 
-        # 1b. Sub-Meshes (shown for multi-part models like FBX/GLB)
+        # 1b. Sub-meshes (shown for multi-part models like FBX/GLB)
         self.parts_group = QGroupBox("Sub-Meshes (Parts)")
         parts_layout = QVBoxLayout(self.parts_group)
-
         self.parts_filter = QLineEdit()
         self.parts_filter.setPlaceholderText("Filter parts (e.g. wheel, door, glass)...")
+        self.parts_filter.setClearButtonEnabled(True)
         self.parts_filter.textChanged.connect(self._filter_parts_list)
         parts_layout.addWidget(self.parts_filter)
 
@@ -1241,42 +1370,50 @@ class StormworksConverterGUI(QMainWindow):
             b.clicked.connect(lambda _, m=mode: self._bulk_toggle_parts(m))
             btn_row.addWidget(b)
         parts_layout.addLayout(btn_row)
+        self._desc(
+            "Check or uncheck individual sub-meshes to include in the build. All/None/Invert respects the filter.",
+            parts_layout,
+        )
 
         self.parts_list = QListWidget()
         self.parts_list.setMaximumHeight(170)
         self.parts_list.itemChanged.connect(self._on_parts_changed)
         parts_layout.addWidget(self.parts_list)
-
         self.parts_group.hide()
         controls.addWidget(self.parts_group)
 
-        # 2. Orientation
-        rot_group = QGroupBox("2. Orientation (90° Steps)")
-        rot_grid = QGridLayout(rot_group)
-        for i, label in enumerate(("Rot X", "Rot Y", "Rot Z")):
+        # 2. Orientation (collapsible) ------------------------------------
+        self.rot_group = CollapsibleSection("2. Orientation", expanded=True)
+        rot_layout = self.rot_group.content_layout
+
+        rot_grid = QGridLayout()
+        for i, label in enumerate(("Rot X 90°", "Rot Y 90°", "Rot Z 90°")):
             btn = QPushButton(label)
             btn.clicked.connect(lambda _, a=i: self.rotate_axis(a))
             rot_grid.addWidget(btn, 0, i)
         zup = QPushButton("Z-up → Y-up")
-        zup.setToolTip("Fixes Blender-style exports (Z up) for Stormworks (Y up).")
         zup.clicked.connect(self.z_up_to_y_up)
         reset_rot = QPushButton("Reset")
         reset_rot.clicked.connect(self.reset_orientation)
         rot_grid.addWidget(zup, 1, 0, 1, 2)
         rot_grid.addWidget(reset_rot, 1, 2)
+        rot_layout.addLayout(rot_grid)
+
         self.rot_label = QLabel("Rotation: X 0°  Y 0°  Z 0°")
         self.rot_label.setObjectName("hint")
-        rot_grid.addWidget(self.rot_label, 2, 0, 1, 3)
+        rot_layout.addWidget(self.rot_label)
+        self._desc("Rotate the model in 90° steps. Use Z-up → Y-up for Blender exports.", rot_layout)
 
         level_btn = QPushButton("Auto-level (rest flat on ground)")
-        level_btn.setToolTip(
-            "Finds the model's largest flat underside and tilts the model so it sits "
-            "flat on the ground plane instead of at an angle."
-        )
         level_btn.clicked.connect(self.auto_level)
-        rot_grid.addWidget(level_btn, 3, 0, 1, 3)
+        rot_layout.addWidget(level_btn)
+        self._desc(
+            "Finds the largest flat underside and tilts the model so it sits flat on the ground.",
+            rot_layout,
+        )
 
-        rot_grid.addWidget(QLabel("Fine tilt X / Z (°):"), 4, 0, 1, 1)
+        tilt_row = QHBoxLayout()
+        tilt_row.addWidget(QLabel("Fine tilt X / Z (°):"))
         self.tilt_x_spin = QDoubleSpinBox()
         self.tilt_z_spin = QDoubleSpinBox()
         for sp in (self.tilt_x_spin, self.tilt_z_spin):
@@ -1284,18 +1421,19 @@ class StormworksConverterGUI(QMainWindow):
             sp.setSingleStep(0.5)
             sp.setDecimals(1)
             sp.valueChanged.connect(self.schedule_rebuild)
-        rot_grid.addWidget(self.tilt_x_spin, 4, 1)
-        rot_grid.addWidget(self.tilt_z_spin, 4, 2)
+            tilt_row.addWidget(sp)
+        rot_layout.addLayout(tilt_row)
+        self._desc("Manual pitch (X) and roll (Z) adjustments in degrees for fine leveling.", rot_layout)
 
         self.level_label = QLabel("")
         self.level_label.setObjectName("hint")
         self.level_label.setWordWrap(True)
-        rot_grid.addWidget(self.level_label, 5, 0, 1, 3)
-        controls.addWidget(rot_group)
+        rot_layout.addWidget(self.level_label)
+        controls.addWidget(self.rot_group)
 
-        # 3. Voxelization
-        vox_group = QGroupBox("3. Voxelization")
-        vox_layout = QVBoxLayout(vox_group)
+        # 3. Voxelization (collapsible) -----------------------------------
+        self.vox_group = CollapsibleSection("3. Voxelization", expanded=True)
+        vox_layout = self.vox_group.content_layout
 
         len_row = QHBoxLayout()
         len_row.addWidget(QLabel("Size (blocks):"))
@@ -1311,6 +1449,7 @@ class StormworksConverterGUI(QMainWindow):
         self.length_slider.valueChanged.connect(self.length_spin.setValue)
         self.length_spin.valueChanged.connect(self.length_slider.setValue)
         self.length_spin.valueChanged.connect(self.schedule_rebuild)
+        self._desc("Target size in Stormworks blocks along the chosen axis (1 block = 0.25 m).", vox_layout)
 
         fit_row = QHBoxLayout()
         fit_row.addWidget(QLabel("Fit size to:"))
@@ -1319,115 +1458,115 @@ class StormworksConverterGUI(QMainWindow):
         self.fit_combo.currentIndexChanged.connect(self.schedule_rebuild)
         fit_row.addWidget(self.fit_combo)
         vox_layout.addLayout(fit_row)
+        self._desc("Which dimension the Size setting controls; other axes scale proportionally.", vox_layout)
 
-        self.hollow_cb = self._checkbox("Hollow Shell (saves parts)", True, self.schedule_rebuild, vox_layout)
-        thick_row = QHBoxLayout()
-        thick_row.addWidget(QLabel("Shell thickness:"))
+        self.hollow_cb = self._checkbox(
+            "Hollow shell (saves parts)", True, self.schedule_rebuild, vox_layout,
+            "Removes interior blocks and keeps only the outer shell to cut down part count.",
+        )
         self.thick_spin = QSpinBox()
         self.thick_spin.setRange(1, 6)
         self.thick_spin.setValue(1)
-        self.thick_spin.valueChanged.connect(self.schedule_rebuild)
-        thick_row.addWidget(self.thick_spin)
-        vox_layout.addLayout(thick_row)
+        self._spin_row(
+            vox_layout, "Shell thickness:", self.thick_spin,
+            "Wall thickness in blocks when Hollow shell is enabled.",
+        )
         self.hollow_cb.toggled.connect(self.thick_spin.setEnabled)
 
-        isl_row = QHBoxLayout()
-        isl_row.addWidget(QLabel("Remove islands < N:"))
         self.island_spin = QSpinBox()
         self.island_spin.setRange(0, 5000)
-        self.island_spin.setValue(0)
-        self.island_spin.setToolTip("Deletes floating clusters smaller than N blocks. 0 = off.")
-        self.island_spin.valueChanged.connect(self.schedule_rebuild)
-        isl_row.addWidget(self.island_spin)
-        vox_layout.addLayout(isl_row)
+        self._spin_row(
+            vox_layout, "Remove islands < N:", self.island_spin,
+            "Deletes disconnected floating clusters smaller than N blocks (0 = off).",
+        )
 
-        budget_row = QHBoxLayout()
-        budget_row.addWidget(QLabel("Part budget (k):"))
         self.budget_spin = QSpinBox()
         self.budget_spin.setRange(0, 5000)
         self.budget_spin.setValue(DEFAULT_PART_BUDGET // 1000)
-        self.budget_spin.setToolTip(
-            "Safety net: if the block count exceeds this many thousand, resolution is "
-            "lowered automatically so the app never runs out of memory. 0 = unlimited."
+        self._spin_row(
+            vox_layout, "Part budget (thousands):", self.budget_spin,
+            "Auto-lowers resolution if blocks exceed this limit to prevent crashes (0 = unlimited).",
         )
-        self.budget_spin.valueChanged.connect(self.schedule_rebuild)
-        budget_row.addWidget(self.budget_spin)
-        vox_layout.addLayout(budget_row)
 
-        flat_row = QHBoxLayout()
-        flat_row.addWidget(QLabel("Flatten base (gap ≤ N):"))
         self.flat_spin = QSpinBox()
         self.flat_spin.setRange(0, 10)
-        self.flat_spin.setValue(0)
-        self.flat_spin.setToolTip(
-            "Fills columns that float up to N blocks above the lowest point so the "
-            "underside is flat instead of stepped. 0 = off."
+        self._spin_row(
+            vox_layout, "Flatten base (gap ≤ N):", self.flat_spin,
+            "Extends columns floating up to N blocks above the lowest point down to the ground (0 = off).",
         )
-        self.flat_spin.valueChanged.connect(self.schedule_rebuild)
-        flat_row.addWidget(self.flat_spin)
-        vox_layout.addLayout(flat_row)
-        controls.addWidget(vox_group)
 
-        # 4. Smoothing
-        smooth_group = QGroupBox("4. Smoothing")
-        smooth_layout = QVBoxLayout(smooth_group)
-        self.ext_only_cb = self._checkbox("Exterior-only smoothing", True, self.schedule_rebuild, smooth_layout)
-        self.wedges_cb = self._checkbox("Auto wedges (02_wedge)", True, self.schedule_rebuild, smooth_layout)
-        self.pyramids_cb = self._checkbox("Auto corners (03_pyramid)", True, self.schedule_rebuild, smooth_layout)
+        self.notes_lbl = QLabel("")
+        self.notes_lbl.setObjectName("warn")
+        self.notes_lbl.setWordWrap(True)
+        vox_layout.addWidget(self.notes_lbl)
+        controls.addWidget(self.vox_group)
 
-        shape_row = QHBoxLayout()
-        shape_row.addWidget(QLabel("Smooth shape (adds blocks):"))
+        # 4. Smoothing (collapsible) --------------------------------------
+        self.smooth_group = CollapsibleSection("4. Smoothing", expanded=True)
+        smooth_layout = self.smooth_group.content_layout
+        self.ext_only_cb = self._checkbox(
+            "Exterior-only smoothing", True, self.schedule_rebuild, smooth_layout,
+            "Adds wedges and pyramids only on the outside surface, leaving hollow interiors clean.",
+        )
+        self.wedges_cb = self._checkbox(
+            "Auto wedges (02_wedge)", True, self.schedule_rebuild, smooth_layout,
+            "Fills stair-stepped concave edges with 1×1 wedges.",
+        )
+        self.pyramids_cb = self._checkbox(
+            "Auto corners (03_pyramid)", True, self.schedule_rebuild, smooth_layout,
+            "Fills concave 3-way inside corners with pyramids.",
+        )
+
         self.smooth_spin = QSpinBox()
         self.smooth_spin.setRange(0, 6)
-        self.smooth_spin.setValue(0)
-        self.smooth_spin.setToolTip(
-            "Number of add-only smoothing passes. Fills notches, dents and stepped "
-            "concave areas before the model is hollowed. 0 = off."
+        self._spin_row(
+            smooth_layout, "Smooth shape (adds blocks):", self.smooth_spin,
+            "Add-only smoothing passes that fill notches and dents before hollowing (0 = off).",
         )
-        self.smooth_spin.valueChanged.connect(self.schedule_rebuild)
-        shape_row.addWidget(self.smooth_spin)
-        smooth_layout.addLayout(shape_row)
 
         self.smooth_mode_combo = QComboBox()
         self.smooth_mode_combo.addItems(["Fill notches & corners", "Close dents & gaps (stronger)"])
-        self.smooth_mode_combo.setToolTip(
-            "Fill notches: adds a block where most neighbors are solid.\n"
-            "Close dents: bridges wider dents and narrow gaps."
-        )
         self.smooth_mode_combo.currentIndexChanged.connect(self.schedule_rebuild)
         smooth_layout.addWidget(self.smooth_mode_combo)
+        self._desc(
+            "Fill notches plugs tight corners; Close dents bridges wider gaps via morphological closing.",
+            smooth_layout,
+        )
 
         self.round_edges_cb = self._checkbox(
             "Round convex edges (wedges)", False, self.schedule_rebuild, smooth_layout,
-            "Swaps blocks along straight outer edges for wedges so edges look beveled.",
+            "Replaces straight outer edge blocks with wedges for a beveled look.",
         )
         self.round_corners_cb = self._checkbox(
             "Round convex corners (pyramids)", False, self.schedule_rebuild, smooth_layout,
-            "Swaps blocks on sharp outer 3-way corners for pyramids. Best with edge rounding on.",
+            "Replaces sharp outer 3-way corner blocks with pyramids. Works best with edge rounding on.",
         )
-        controls.addWidget(smooth_group)
+        controls.addWidget(self.smooth_group)
 
-        # 5. View
-        view_group = QGroupBox("5. Viewport")
+        # 5. Colors & viewport -------------------------------------------
+        view_group = QGroupBox("5. Colors && Viewport")
         view_layout = QVBoxLayout(view_group)
-        self.model_colors_cb = self._checkbox("Use model paint colors", False, self.render_scene, view_layout)
-        pal_row = QHBoxLayout()
-        pal_row.addWidget(QLabel("Limit paint colors (0 = all):"))
+        self.model_colors_cb = self._checkbox(
+            "Paint with model colors (preview + export)", False, self.render_scene, view_layout,
+            "Samples texture/vertex colors for each block. Uncheck to export an unpainted vehicle.",
+        )
         self.palette_spin = QSpinBox()
         self.palette_spin.setRange(0, 64)
-        self.palette_spin.setValue(0)
-        self.palette_spin.setToolTip(
-            "Reduces the paint to at most N colors for a cleaner, less noisy look. "
-            "Applies to preview and export."
+        self._spin_row(
+            view_layout, "Limit paint colors (0 = all):", self.palette_spin,
+            "Clusters paint down to N colors using k-means for a cleaner look in preview and export.",
         )
-        self.palette_spin.valueChanged.connect(self.schedule_rebuild)
-        pal_row.addWidget(self.palette_spin)
-        view_layout.addLayout(pal_row)
-        self.edges_cb = self._checkbox("Show block grid lines", True, self.render_scene, view_layout)
-        self.ortho_cb = self._checkbox("Orthographic camera", False, self._toggle_ortho, view_layout)
+        self.edges_cb = self._checkbox(
+            "Show block grid lines", True, self.render_scene, view_layout,
+            "Draws dark outlines around individual blocks, wedges, and pyramids in the viewport.",
+        )
+        self.ortho_cb = self._checkbox(
+            "Orthographic camera", False, self._toggle_ortho, view_layout,
+            "Switches from perspective to flat parallel projection for checking alignment and proportions.",
+        )
         self.ground_cb = self._checkbox(
             "Show ground plane", True, self.render_scene, view_layout,
-            "Translucent flat surface under the lowest blocks, showing how it rests.",
+            "Displays a translucent reference grid under the lowest blocks.",
         )
 
         cut_row = QHBoxLayout()
@@ -1439,19 +1578,21 @@ class StormworksConverterGUI(QMainWindow):
         self.cut_slider.setRange(0, 0)
         self.cut_slider.valueChanged.connect(self._on_cut_changed)
         view_layout.addWidget(self.cut_slider)
+        self._desc("Hides layers above this height to inspect hollow interiors (preview only).", view_layout)
 
         cam_grid = QGridLayout()
-        for i, (name, fn) in enumerate(
-            (("Iso", self.reset_camera), ("Front", lambda: self._view("xy")),
-             ("Side", lambda: self._view("zy")), ("Top", lambda: self._view("xz")))
-        ):
+        for i, (name, fn) in enumerate((
+            ("Iso", self.reset_camera), ("Front", lambda: self._view("xy")),
+            ("Side", lambda: self._view("zy")), ("Top", lambda: self._view("xz")),
+        )):
             b = QPushButton(name)
             b.clicked.connect(fn)
             cam_grid.addWidget(b, 0, i)
         view_layout.addLayout(cam_grid)
+        self._desc("Snap the 3D viewport camera to standard viewing angles.", view_layout)
         controls.addWidget(view_group)
 
-        # Stats
+        # Stats -----------------------------------------------------------
         stats_group = QGroupBox("Live Stats")
         stats_form = QFormLayout(stats_group)
         self.blocks_lbl = QLabel("0")
@@ -1462,16 +1603,14 @@ class StormworksConverterGUI(QMainWindow):
         self.meters_lbl = QLabel("—")
         self.contact_lbl = QLabel("—")
         self.colors_lbl = QLabel("—")
-        stats_form.addRow("Blocks:", self.blocks_lbl)
-        stats_form.addRow("Wedges:", self.wedges_lbl)
-        stats_form.addRow("Pyramids:", self.pyramids_lbl)
-        stats_form.addRow("Total parts:", self.total_lbl)
-        stats_form.addRow("Size (blocks):", self.dims_lbl)
-        stats_form.addRow("Size (meters):", self.meters_lbl)
-        stats_form.addRow("Ground contact:", self.contact_lbl)
-        stats_form.addRow("Paint colors:", self.colors_lbl)
+        for name, lbl in (
+            ("Blocks:", self.blocks_lbl), ("Wedges:", self.wedges_lbl),
+            ("Pyramids:", self.pyramids_lbl), ("Total parts:", self.total_lbl),
+            ("Size (blocks):", self.dims_lbl), ("Size (meters):", self.meters_lbl),
+            ("Ground contact:", self.contact_lbl), ("Paint colors:", self.colors_lbl),
+        ):
+            stats_form.addRow(name, lbl)
         controls.addWidget(stats_group)
-
         controls.addStretch()
 
         self.export_btn = QPushButton("Export Stormworks XML...")
@@ -1481,10 +1620,15 @@ class StormworksConverterGUI(QMainWindow):
         self.export_btn.clicked.connect(self.export_xml)
         controls.addWidget(self.export_btn)
 
+        # Settings that only make sense once a model is loaded
+        self._model_groups = (self.rot_group, self.vox_group, self.smooth_group)
+        for g in self._model_groups:
+            g.setEnabled(False)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(panel)
-        scroll.setFixedWidth(340)
+        scroll.setFixedWidth(365)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         main_layout.addWidget(scroll)
 
@@ -1499,7 +1643,20 @@ class StormworksConverterGUI(QMainWindow):
         self.progress.hide()
         self.statusBar().addPermanentWidget(self.progress)
 
-    # ---------- Settings persistence ----------
+    def _show_welcome(self, show: bool):
+        try:
+            if show:
+                self.plotter.add_text(
+                    "Drop a 3D model here or use File > Open\n"
+                    "(.obj .stl .glb .gltf .ply .off .fbx)",
+                    position="upper_edge", font_size=11, color="#8793a3", name="welcome",
+                )
+            else:
+                self.plotter.remove_actor("welcome")
+        except Exception:
+            pass
+
+    # ---------------------------------------------------- Settings persistence
 
     def _settings_items(self):
         return [
@@ -1522,6 +1679,10 @@ class StormworksConverterGUI(QMainWindow):
             ("colors", self.model_colors_cb, "check"),
             ("edges", self.edges_cb, "check"),
             ("ortho", self.ortho_cb, "check"),
+            ("show_descriptions", self.show_desc_act, "action"),
+            ("sec_rot_expanded", self.rot_group, "section"),
+            ("sec_vox_expanded", self.vox_group, "section"),
+            ("sec_smooth_expanded", self.smooth_group, "section"),
         ]
 
     def _load_settings(self):
@@ -1535,6 +1696,8 @@ class StormworksConverterGUI(QMainWindow):
                     w.setValue(int(s.value(key)))
                 elif kind == "index":
                     w.setCurrentIndex(int(s.value(key)))
+                elif kind == "section":
+                    w.set_expanded(str(s.value(key)).lower() in ("true", "1"))
                 else:
                     w.setChecked(str(s.value(key)).lower() in ("true", "1"))
             except Exception:
@@ -1544,6 +1707,7 @@ class StormworksConverterGUI(QMainWindow):
         self.length_slider.setValue(self.length_spin.value())
         self.length_slider.blockSignals(False)
         self.thick_spin.setEnabled(self.hollow_cb.isChecked())
+        self._toggle_descriptions(self.show_desc_act.isChecked())
 
     def _save_settings(self):
         s = QSettings("SMC", "StormworksConverter")
@@ -1552,10 +1716,12 @@ class StormworksConverterGUI(QMainWindow):
                 s.setValue(key, w.value())
             elif kind == "index":
                 s.setValue(key, w.currentIndex())
+            elif kind == "section":
+                s.setValue(key, w.is_expanded())
             else:
                 s.setValue(key, w.isChecked())
 
-    # ---------- Drag & drop ----------
+    # --------------------------------------------------------- Drag & drop
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
@@ -1566,18 +1732,33 @@ class StormworksConverterGUI(QMainWindow):
         if urls:
             self.load_path(urls[0].toLocalFile())
 
-    # ---------- Loading / sub-mesh checklist / orientation ----------
+    # ------------------------------------------- Loading / parts / orientation
 
     def open_model(self):
+        s = QSettings("SMC", "StormworksConverter")
         exts = " ".join(f"*{e}" for e in SUPPORTED)
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select 3D Model", "", f"3D Models ({exts});;All Files (*)"
+            self, "Select 3D Model", str(s.value("last_open_dir", "")),
+            f"3D Models ({exts});;All Files (*)",
         )
         if path:
+            s.setValue("last_open_dir", os.path.dirname(path))
             self.load_path(path)
 
     def load_path(self, path: str):
-        if not os.path.isfile(path) or getattr(self, "_loader", None) is not None:
+        if self._loader is not None:
+            self.statusBar().showMessage("Still loading the previous file, please wait...")
+            return
+        if not os.path.isfile(path):
+            self.statusBar().showMessage("That is not a file.")
+            return
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in SUPPORTED:
+            QMessageBox.warning(
+                self, "Unsupported file",
+                f"'{ext or os.path.basename(path)}' is not supported.\n\n"
+                f"Supported formats: {', '.join(SUPPORTED)}",
+            )
             return
         self._loader = LoadWorker(path)
         self._loader.finished.connect(self._on_loaded)
@@ -1593,17 +1774,19 @@ class StormworksConverterGUI(QMainWindow):
         loader.deleteLater()
         if loader.error:
             self.statusBar().showMessage("Load failed.")
-            QMessageBox.critical(self, "Load Error", f"Failed to load model:\n{loader.error}")
+            QMessageBox.critical(self, "Load Error", f"Failed to load model:\n\n{loader.error}")
             return
 
         self.mesh_parts = loader.parts
-        self._load_note = loader.note
+        self._load_notes = loader.notes
         self.model_name = os.path.splitext(os.path.basename(loader.path))[0]
         self.rot_steps = [0, 0, 0]
         self._update_rot_label()
         self.file_label.setText(os.path.basename(loader.path))
+        self._show_welcome(False)
+        for g in self._model_groups:
+            g.setEnabled(True)
 
-        # Populate sub-mesh checklist
         self.parts_list.blockSignals(True)
         self.parts_list.clear()
         self.parts_filter.clear()
@@ -1626,23 +1809,15 @@ class StormworksConverterGUI(QMainWindow):
             item.setHidden(bool(needle) and needle not in item.text().lower())
 
     def _bulk_toggle_parts(self, mode: str):
-        """Applies All / None / Invert to currently visible (filtered) items."""
+        """Applies All / None / Invert to the currently visible (filtered) items."""
         self.parts_list.blockSignals(True)
         for row in range(self.parts_list.count()):
             item = self.parts_list.item(row)
             if item.isHidden():
                 continue
-            if mode == "all":
-                item.setCheckState(Qt.CheckState.Checked)
-            elif mode == "none":
-                item.setCheckState(Qt.CheckState.Unchecked)
-            else:
-                new_state = (
-                    Qt.CheckState.Unchecked
-                    if item.checkState() == Qt.CheckState.Checked
-                    else Qt.CheckState.Checked
-                )
-                item.setCheckState(new_state)
+            checked = item.checkState() == Qt.CheckState.Checked
+            new_checked = {"all": True, "none": False}.get(mode, not checked)
+            item.setCheckState(Qt.CheckState.Checked if new_checked else Qt.CheckState.Unchecked)
         self.parts_list.blockSignals(False)
         self._on_parts_changed()
 
@@ -1651,26 +1826,26 @@ class StormworksConverterGUI(QMainWindow):
         for row in range(self.parts_list.count()):
             item = self.parts_list.item(row)
             if item.checkState() == Qt.CheckState.Checked:
-                idx = item.data(Qt.ItemDataRole.UserRole)
-                selected.append(self.mesh_parts[idx][1])
+                selected.append(self.mesh_parts[item.data(Qt.ItemDataRole.UserRole)][1])
 
         self._vox_cache = None
         if not selected:
+            self.update_timer.stop()
             self.base_mesh = None
             self.mesh_info.setText("No sub-meshes selected.")
+            self.notes_lbl.setText("")
             self.export_btn.setEnabled(False)
             self.export_act.setEnabled(False)
-            self.block_coords = np.empty((0, 3), dtype=int)
-            self.wedge_coords = np.empty((0, 3), dtype=int)
-            self.pyr_coords = np.empty((0, 3), dtype=int)
-            self._update_stats()
-            self.render_scene()
+            self._set_results(
+                np.empty((0, 3), dtype=int), np.empty((0, 3), dtype=np.uint8),
+                PartSet.empty(), PartSet.empty(),
+            )
             return
 
         self.base_mesh = selected[0] if len(selected) == 1 else trimesh.util.concatenate(selected)
         mesh = self.base_mesh
         wt = "watertight" if mesh.is_watertight else "NOT watertight (fill may be incomplete)"
-        extra = f"\n{self._load_note}" if self._load_note else ""
+        extra = "".join(f"\n{n}" for n in self._load_notes)
         self.mesh_info.setText(
             f"{len(selected)}/{len(self.mesh_parts)} parts · "
             f"{len(mesh.vertices):,} verts · {len(mesh.faces):,} faces · {wt}{extra}"
@@ -1717,19 +1892,18 @@ class StormworksConverterGUI(QMainWindow):
             self.level_label.setText(f"Corrected a {angle:.1f}° tilt so the base sits flat.")
         self.rebuild_voxels()
 
-    def rotate_axis(self, axis_idx: int):
+    def _rotate_steps(self, axis_idx: int, delta: int):
         if self.base_mesh is None:
             return
-        self.rot_steps[axis_idx] = (self.rot_steps[axis_idx] + 1) % 4
+        self.rot_steps[axis_idx] = (self.rot_steps[axis_idx] + delta) % 4
         self._update_rot_label()
         self.schedule_rebuild()
 
+    def rotate_axis(self, axis_idx: int):
+        self._rotate_steps(axis_idx, 1)
+
     def z_up_to_y_up(self):
-        if self.base_mesh is None:
-            return
-        self.rot_steps[0] = (self.rot_steps[0] + 3) % 4
-        self._update_rot_label()
-        self.schedule_rebuild()
+        self._rotate_steps(0, 3)
 
     def reset_orientation(self):
         if self.base_mesh is None:
@@ -1738,7 +1912,7 @@ class StormworksConverterGUI(QMainWindow):
         self._update_rot_label()
         self.schedule_rebuild()
 
-    # ---------- Build pipeline (threaded) ----------
+    # ------------------------------------------------ Build pipeline (threaded)
 
     def _params(self) -> BuildParams:
         return BuildParams(
@@ -1767,6 +1941,9 @@ class StormworksConverterGUI(QMainWindow):
         if self.base_mesh is not None:
             self.update_timer.start()
 
+    def _is_building(self) -> bool:
+        return self._worker is not None or self.update_timer.isActive()
+
     def rebuild_voxels(self):
         if self.base_mesh is None:
             return
@@ -1780,54 +1957,52 @@ class StormworksConverterGUI(QMainWindow):
         self._worker.start()
 
     def _on_worker_finished(self):
-        worker = self._worker
-        self._worker = None
+        worker, self._worker = self._worker, None
         self.progress.hide()
         if worker is None:
             return
         worker.deleteLater()
 
-        if self._pending:
+        # Settings or the selected parts changed while building: this result is stale.
+        if self._pending or worker.mesh is not self.base_mesh:
             self._pending = False
             self.rebuild_voxels()
             return
         if worker.error:
             self.statusBar().showMessage("Build failed.")
-            QMessageBox.critical(self, "Build Error", f"Voxelization failed:\n{worker.error}")
+            QMessageBox.critical(self, "Build Error", f"Voxelization failed:\n\n{worker.error}")
             return
 
         res = worker.result
         self._vox_cache = (res["key"], res["coords"], res["colors"], res["notes"])
-        self.block_coords, self.block_colors = res["blocks"]
-        (
-            self.wedge_coords, self.wedge_rots, self.wedge_colors,
-            self.pyr_coords, self.pyr_rots, self.pyr_colors,
-        ) = res["smooth"]
+        self._set_results(*res["blocks"], res["wedges"], res["pyramids"])
+        self.notes_lbl.setText("\n".join(res["notes"]))
 
+        msg = f"Built in {res['elapsed']:.2f}s" + (" (voxels reused)" if res["reused"] else "")
+        if res["notes"]:
+            msg += "  |  " + res["notes"][-1]
+        self.statusBar().showMessage(msg)
+
+    def _set_results(self, coords, colors, wedges: PartSet, pyramids: PartSet):
+        self.block_coords, self.block_colors = coords, colors
+        self.wedges, self.pyramids = wedges, pyramids
         self._update_stats()
         self._update_cut_range()
         self.render_scene()
-        note = " (voxels reused)" if res["reused"] else ""
-        msg = f"Built in {res['elapsed']:.2f}s{note}"
-        if res["notes"]:
-            msg += "  |  " + res["notes"][-1]
-            self.mesh_info.setToolTip("\n".join(res["notes"]))
-        self.statusBar().showMessage(msg)
 
-    # ---------- Stats / cutaway ----------
+    # ------------------------------------------------------ Stats / cutaway
 
     def _all_points(self):
-        parts = [a for a in (self.block_coords, self.wedge_coords, self.pyr_coords) if len(a) > 0]
+        parts = [a for a in (self.block_coords, self.wedges.coords, self.pyramids.coords) if len(a)]
         return np.vstack(parts) if parts else None
 
     def _update_stats(self):
-        nb, nw, npy = len(self.block_coords), len(self.wedge_coords), len(self.pyr_coords)
+        nb, nw, npy = len(self.block_coords), self.wedges.count, self.pyramids.count
         total = nb + nw + npy
         self.blocks_lbl.setText(f"{nb:,}")
         self.wedges_lbl.setText(f"{nw:,}")
         self.pyramids_lbl.setText(f"{npy:,}")
-        color = "#d8dee6"
-        suffix = ""
+        color, suffix = "#d8dee6", ""
         if total >= PART_HEAVY:
             color, suffix = "#ff6b6b", "  (very heavy)"
         elif total >= PART_WARN:
@@ -1859,36 +2034,32 @@ class StormworksConverterGUI(QMainWindow):
 
     def _update_cut_range(self):
         pts = self._all_points()
-        self.cut_slider.blockSignals(True)
+        slider = self.cut_slider
+        slider.blockSignals(True)
         if pts is None:
-            self.cut_slider.setRange(0, 0)
+            slider.setRange(0, 0)
             self.cut_lbl.setText("—")
         else:
             lo, hi = int(pts[:, 1].min()), int(pts[:, 1].max())
-            was_full = self.cut_slider.value() >= self.cut_slider.maximum()
-            self.cut_slider.setRange(lo, hi)
+            # Must be read before the range changes, or a rebuilt model would start cut off.
+            was_full = slider.value() >= slider.maximum()
+            slider.setRange(lo, hi)
             if was_full or self._first_render:
-                self.cut_slider.setValue(hi)
-            self.cut_lbl.setText("off" if self.cut_slider.value() >= hi else str(self.cut_slider.value()))
-        self.cut_slider.blockSignals(False)
+                slider.setValue(hi)
+            self.cut_lbl.setText("off" if slider.value() >= hi else str(slider.value()))
+        slider.blockSignals(False)
 
     def _on_cut_changed(self, value):
         self.cut_lbl.setText("off" if value >= self.cut_slider.maximum() else str(value))
         self.render_scene()
 
-    # ---------- Rendering ----------
+    # ------------------------------------------------------------ Rendering
 
     def render_scene(self, *_):
         show_edges = self.edges_cb.isChecked()
         use_paint = self.model_colors_cb.isChecked()
         cut_active = self.cut_slider.value() < self.cut_slider.maximum()
         ymax = self.cut_slider.value()
-
-        def sel(coords, *arrays):
-            if not cut_active or len(coords) == 0:
-                return (coords, *arrays)
-            m = coords[:, 1] <= ymax
-            return (coords[m], *(a[m] for a in arrays))
 
         def draw_actor(name, mesh, fallback_color, edge_color):
             if mesh is None:
@@ -1908,19 +2079,17 @@ class StormworksConverterGUI(QMainWindow):
                     show_edges=show_edges, edge_color=edge_color, reset_camera=False,
                 )
 
-        bc, bcol = sel(self.block_coords, self.block_colors)
-        wc, wr, wcol = sel(self.wedge_coords, self.wedge_rots, self.wedge_colors)
-        pc, pr, pcol = sel(self.pyr_coords, self.pyr_rots, self.pyr_colors)
+        bc, bcol = self.block_coords, self.block_colors
+        wedges, pyramids = self.wedges, self.pyramids
+        if cut_active:
+            m = bc[:, 1] <= ymax
+            bc, bcol = bc[m], bcol[m]
+            wedges = wedges.where(wedges.coords[:, 1] <= ymax)
+            pyramids = pyramids.where(pyramids.coords[:, 1] <= ymax)
 
         b_mesh = build_blocks_polydata(bc, bcol if use_paint else None) if len(bc) else None
-        w_mesh = (
-            build_rotated_polydata(wc, wr, WEDGE_VERTS, WEDGE_FACES, wcol if use_paint else None)
-            if len(wc) else None
-        )
-        p_mesh = (
-            build_rotated_polydata(pc, pr, PYRAMID_VERTS, PYRAMID_FACES, pcol if use_paint else None)
-            if len(pc) else None
-        )
+        w_mesh = build_rotated_polydata(wedges, WEDGE_VERTS, WEDGE_FACES, use_paint) if wedges.count else None
+        p_mesh = build_rotated_polydata(pyramids, PYRAMID_VERTS, PYRAMID_FACES, use_paint) if pyramids.count else None
 
         draw_actor("blocks", b_mesh, "#cfd8dc", "#37474f")
         draw_actor("wedges", w_mesh, "#26c6da", "#004d40")
@@ -1969,14 +2138,21 @@ class StormworksConverterGUI(QMainWindow):
         self.plotter.view_isometric()
         self.plotter.reset_camera()
 
-    # ---------- Export ----------
+    # --------------------------------------------------------------- Export
 
     def export_xml(self):
-        if len(self.block_coords) + len(self.wedge_coords) + len(self.pyr_coords) == 0:
+        total = len(self.block_coords) + self.wedges.count + self.pyramids.count
+        if total == 0:
             QMessageBox.warning(self, "Nothing to export", "The model has no parts yet.")
             return
-        total = len(self.block_coords) + len(self.wedge_coords) + len(self.pyr_coords)
-        if total > 200_000:
+        if self._is_building():
+            QMessageBox.information(
+                self, "Still building",
+                "The preview is still updating. Please try again in a moment so the "
+                "export matches what you see.",
+            )
+            return
+        if total > PART_EXPORT_CONFIRM:
             ans = QMessageBox.question(
                 self, "Very large vehicle",
                 f"This vehicle has {total:,} parts. Stormworks may load it very slowly or "
@@ -1984,49 +2160,55 @@ class StormworksConverterGUI(QMainWindow):
             )
             if ans != QMessageBox.StandardButton.Yes:
                 return
-        default_dir = os.path.expandvars(r"%AppData%\Stormworks\data\vehicles")
-        initial_path = (
-            os.path.join(default_dir, f"{self.model_name}.xml")
-            if os.path.isdir(default_dir)
-            else f"{self.model_name}.xml"
-        )
+
+        s = QSettings("SMC", "StormworksConverter")
+        sw_dir = os.path.expandvars(r"%AppData%\Stormworks\data\vehicles")
+        start_dir = str(s.value("last_export_dir", "")) or (sw_dir if os.path.isdir(sw_dir) else "")
         out_path, _ = QFileDialog.getSaveFileName(
-            self, "Save Stormworks Vehicle XML", initial_path, "Stormworks Vehicle (*.xml)"
+            self, "Save Stormworks Vehicle XML",
+            os.path.join(start_dir, f"{self.model_name}.xml"), "Stormworks Vehicle (*.xml)",
         )
         if not out_path:
             return
+        if not out_path.lower().endswith(".xml"):
+            out_path += ".xml"
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             export_stormworks_xml(
-                self.block_coords, self.block_colors,
-                self.wedge_coords, self.wedge_rots, self.wedge_colors,
-                self.pyr_coords, self.pyr_rots, self.pyr_colors,
-                export_paint=self.model_colors_cb.isChecked(),
-                output_path=out_path,
-            )
-            self.statusBar().showMessage(f"Exported to {out_path}")
-            QMessageBox.information(
-                self, "Export Complete",
-                f"Saved {len(self.block_coords):,} blocks, {len(self.wedge_coords):,} wedges, "
-                f"and {len(self.pyr_coords):,} pyramids to:\n{out_path}",
+                self.block_coords, self.block_colors, self.wedges, self.pyramids,
+                export_paint=self.model_colors_cb.isChecked(), output_path=out_path,
             )
         except Exception as exc:
-            QMessageBox.critical(self, "Export Error", f"Failed to save XML:\n{exc}")
-        finally:
             QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Export Error", f"Failed to save XML:\n\n{exc}")
+            return
+        QApplication.restoreOverrideCursor()
+        s.setValue("last_export_dir", os.path.dirname(out_path))
+        self.statusBar().showMessage(f"Exported to {out_path}")
+        QMessageBox.information(
+            self, "Export Complete",
+            f"Saved {len(self.block_coords):,} blocks, {self.wedges.count:,} wedges "
+            f"and {self.pyramids.count:,} pyramids to:\n{out_path}",
+        )
 
     def closeEvent(self, event):
         self._save_settings()
-        if self._worker is not None:
-            self._worker.wait(5000)
+        for thread in (self._worker, self._loader):
+            if thread is not None:
+                thread.wait(5000)
         self.plotter.close()
         super().closeEvent(event)
 
 
-if __name__ == "__main__":
+def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
     window = StormworksConverterGUI()
     window.show()
     sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
