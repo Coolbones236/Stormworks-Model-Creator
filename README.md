@@ -93,4 +93,3 @@ python SMC.py
 - **Keep part counts Stormworks-friendly:** Stats turn yellow above `30,000` parts and red above `60,000`. Keep **Hollow shell** enabled for large vehicles.
 - **Non-watertight meshes:** If the mesh info warns `NOT watertight`, interior filling may be incomplete. Enabling **Smooth shape** (e.g., *Close dents & gaps*) or repairing holes in Blender first helps produce a solid shell.
 - **Cleaner paint jobs:** Textured models often sample thousands of subtle shades. Setting **Limit paint colors** to `8–16` gives a crisp, Stormworks-native look.
->>>>>>> Stashed changes
