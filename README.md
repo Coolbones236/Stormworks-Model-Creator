@@ -23,6 +23,12 @@
 
 ---
 
+## Visual Preview
+
+<img width="2559" height="1439" alt="StormworksModelCreator" src="https://github.com/user-attachments/assets/470377ef-93ae-4485-af69-f03d5c816055" />
+
+---
+
 ## Installation
 
 ### Core Dependencies
