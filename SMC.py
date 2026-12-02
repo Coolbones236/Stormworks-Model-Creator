@@ -55,6 +55,8 @@ from PyQt6.QtWidgets import (
 from scipy.ndimage import binary_dilation, binary_erosion, convolve, generate_binary_structure
 from scipy.ndimage import label as nd_label
 from scipy.spatial import ConvexHull, cKDTree
+from PyQt6.QtGui import QAction, QIcon, QKeySequence
+
 
 # =============================================================================
 # Constants
@@ -72,6 +74,14 @@ IDENTITY9 = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 SUPPORTED = (".obj", ".stl", ".glb", ".gltf", ".ply", ".off", ".fbx")
 PAD = 2  # empty border added around occupancy grids so neighbour lookups never leave them
 DEFAULT_COLOR = np.array([207, 216, 220], dtype=np.uint8)
+
+def resource_path(rel_path: str) -> str:
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, rel_path)
+
+icon_file = resource_path("icon.ico")
+if os.path.isfile(icon_file):
+    self.setWindowIcon(QIcon(icon_file))
 
 # --- Geometry templates for the vectorized 3D preview ---
 
