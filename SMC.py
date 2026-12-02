@@ -79,9 +79,7 @@ def resource_path(rel_path: str) -> str:
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, rel_path)
 
-icon_file = resource_path("icon.ico")
-if os.path.isfile(icon_file):
-    self.setWindowIcon(QIcon(icon_file))
+
 
 # --- Geometry templates for the vectorized 3D preview ---
 
@@ -1276,6 +1274,10 @@ class StormworksConverterGUI(QMainWindow):
             self.plotter.enable_parallel_projection()
         self._show_welcome(True)
         self.statusBar().showMessage("Open or drag & drop a 3D model to begin.")
+
+        icon_file = resource_path("icon.ico")
+        if os.path.isfile(icon_file):
+            self.setWindowIcon(QIcon(icon_file))
 
     # ------------------------------------------------------------------ UI
 
