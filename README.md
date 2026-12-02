@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="SMClogo.jpg" width="160" height="160" alt="Stormworks Model Converter Logo" />
+  <img src="SMCicon.jpg" width="160" height="160" alt="Stormworks Model Converter Logo" />
 </p>
 
 <h1 align="center">Stormworks Model Converter (SMC)</h1>
