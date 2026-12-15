@@ -37,3 +37,7 @@ Requires Python 3.9+ and the following packages:
 
 ```bash
 pip install PyQt6 pyvista pyvistaqt trimesh numpy scipy pillow
+```
+
+### 📄 License
+See LICENSE(/License.md). If you distribute builds, note that they bundle FFmpeg libraries, which carry their own license terms.
