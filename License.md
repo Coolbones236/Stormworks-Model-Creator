@@ -4,7 +4,7 @@ Copyright (c) 2026 Obinyx Labs (David Fernandez). All rights reserved.
 
 IMPORTANT — READ CAREFULLY: This End User License Agreement ("Agreement") is a 
 legal agreement between you ("User") and Obinyx Labs ("Licensor") governing 
-your download, installation, and use of [Application Name], including its 
+your download, installation, and use of [Stormworks Model Creator(SMC)], including its 
 compiled executables, user interface, documentation, and associated visual or 
 audio assets (collectively, the "Software").
 
