@@ -38,7 +38,7 @@ You may not, and may not permit any third party to:
 3. INTELLECTUAL PROPERTY & BRANDING
 Obinyx Labs retains all right, title, and interest in and to the Software, 
 including all copyrights, trade secrets, and other intellectual property 
-rights. Obinyx Labs™, the Obinyx Labs logo, and [Application Name]™ are 
+rights. Obinyx Labs™, the Obinyx Labs logo, and [Stormworks Model Creator(SMC)]™ are 
 trademarks of Obinyx Labs. This Agreement grants you no right or license to 
 use any Obinyx Labs trademarks, logos, or branding.
 
